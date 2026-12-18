@@ -580,8 +580,8 @@ void mm_enc_set_tg_mem(MMContext* ctx, size_t bytes, uint32_t index) {
 
 void mm_enc_barrier(MMContext* ctx) {
     if (!ctx || !ctx->encoder) return;
-    [ctx->encoder barrierAfterEncoderStages:MTLStageDispatch
-                        beforeEncoderStages:MTLStageDispatch
+    [ctx->encoder barrierAfterEncoderStages:(MTLStageDispatch | MTLStageBlit)
+                        beforeEncoderStages:(MTLStageDispatch | MTLStageBlit)
                           visibilityOptions:MTL4VisibilityOptionDevice];
 }
 
@@ -640,6 +640,30 @@ uint64_t mm_cmd_submit_async(MMContext* ctx) {
 int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
     if (!ctx || ticket == 0) return -1;
     if (ctx->event.signaledValue >= ticket) return 0;
+
+    // Default DS41_SPIN_MS=0: tight polling of MTLSharedEvent.signaledValue at 50M/s on Metal 4
+    // triggers 1.1-1.8s IOGPU completion stalls once CBs exceed ~44ms; QOS_CLASS_USER_INTERACTIVE +
+    // waitUntilSignaledValue achieves 0 stalls, +5 tok/s higher peak decode, and 0 wasted P-core burn.
+    static int64_t spin_limit_ns = -1;
+    if (spin_limit_ns < 0) {
+        const char* env = getenv("DS41_SPIN_MS");
+        int ms = env ? atoi(env) : 0;
+        spin_limit_ns = (ms > 0) ? ((int64_t)ms * 1000000LL) : 0;
+    }
+    if (spin_limit_ns > 0) {
+        uint64_t t0 = monotonic_ns();
+        while (ctx->event.signaledValue < ticket) {
+            for (int i = 0; i < 64; ++i) {
+                #if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+                #endif
+            }
+            if (ctx->event.signaledValue >= ticket) return 0;
+            if ((int64_t)(monotonic_ns() - t0) >= spin_limit_ns) break;
+        }
+        if (ctx->event.signaledValue >= ticket) return 0;
+    }
+
     BOOL ok = [ctx->event waitUntilSignaledValue:ticket timeoutMS:60000];
     if (!ok) {
         fprintf(stderr, "[metal] FATAL: GPU wait timeout (60s) waiting for ticket=%llu (signaled=%llu)\n",

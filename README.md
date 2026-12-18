@@ -1,17 +1,17 @@
 # deepseek-v41-metal
 
-Bare-metal **C++20 / Objective-C++ / Metal 4.1 + NAX** single-Mac inference engine for **`DeepSeek-V4.1-Flash`** (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, native lossless MXFP8 dense + MXFP4 384-expert MoE + BF16 `lm_head`/compressor + CSA2 compressed-state attention + Hyper-Connections + Engram mmap SSD offload + bundled DSpark speculative drafter, `292 GiB` RSS).
+Bare-metal **C++20 / Objective-C++ / Metal 4.1 + NAX** single-Mac inference engine and native C++ HTTP/SSE server (`build/ds41-http`) for **`DeepSeek-V4.1-Flash`** (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, native lossless MXFP8 dense + MXFP4 384-expert MoE + BF16 `lm_head`/compressor + BF16 KV / CSA2 compressed-state attention + Hyper-Connections + async SSD Engram streaming + bundled DSpark speculative drafter, `294.4 GiB` peak RSS, full **128K context**).
 
-Built and hill-climbed through **Move 37** specifically for a **single 512 GB Apple M5 Ultra Mac Studio** on stock `iogpu.wired_limit_mb=0` with **`0.00 MB` swap growth** and **100% mathematically lossless** execution (`16/16` golden parity, `16/16` bit-exact `AR == DSpark`, `43/43` exact `wo_a`, `0/24` Engram NgramHash mismatch, and unbiased Leviathan/Chen `T > 0` speculative sampling).
+Built and hill-climbed specifically for a **single 512 GB Apple M5 Ultra Mac Studio** on stock `iogpu.wired_limit_mb=0` with **`0.00 MB` swap growth** and **100% mathematically lossless** execution (`AR == DSpark` bit-exact parity, `0-ULP` tail-edit prefix caching, `3/3` cold 16K Needle-in-a-Haystack PASS, `128K` recall PASS, `43/43` exact `wo_a`, `0/24` Engram NgramHash mismatch, and exact Leviathan/Chen `T > 0` speculative sampling).
 
-### Headline Verified Numbers (Single Apple M5 Ultra 512 GB)
+### Headline Verified Numbers (Single Apple M5 Ultra 512 GB — Live Native C++ HTTP/SSE `ds41-http`)
 
-- **`12.92 s` cold HTTP ready** (`10.20 s` native engine init) — **`2.19×` faster startup than `mlx-serve`/`oMLX`** (`28.34 s`).
-- **`119.48 tok/s` peak (`code`) / `73.84 tok/s` median (`c1 T=0.0` HTTP SSE)** (`140.7 tok/s` raw C++ `CASE1` Bayes-`R*` DSpark) — **`+9.5%` peak vs `mlx-serve` DSpark** (`109.11 tok/s`) with **`69.89%` acceptance / `4.11 tok/cycle`**.
-- **`106.61 tok/s` (`c1 T=1.0` code) / `92.88 tok/s` (`code` thinking)** lossless stochastic decode.
-- **`103.29 tok/s` agg-e2e / `123.48 tok/s` sum-dec** across 4 concurrent HTTP SSE streams (`178.3 tok/s` raw `c4` Batched DSpark `R=6`) via Single-CB Batched DSpark + Multi-Stream Marginal-Cost `R*` Pruner.
-- **`2,376.7 tok/s` (4K) / `2,678.5–2,692.1 tok/s` (16K)** cold HTTP prefill (`2,640.7` / `2,732.4 tok/s` raw C++ CED), **`213.9 ms` (4K) / `256.9 ms` (16K)** warm prefix cache TTFT (`22.2×` faster than cold), **`3/3` 16K Needle-in-a-Haystack PASS** (where `mlx-serve` Control 0 **FAILED** 16K Needle!).
-- **`287.4 GiB` cold / `292.5 GiB` peak RSS**, **`0.00 MB` swap delta**.
+- **`98.31 tok/s` median / `118.92 tok/s` peak (`c1 T=0.0` HTTP SSE)** — **`+33.1%` median live HTTP decode** vs Python FastAPI server (`73.84 tok/s`), with **`80.00%` DSpark acceptance** and **bit-exact `AR == DSpark` (`exact_match=True`)**.
+- **`90.08 tok/s` median / `98.83 tok/s` peak (`c1 T=0.6`)** and **`80.86 tok/s` Thinking mode (`T=0.6`)** lossless stochastic decode.
+- **`117.75 tok/s` agg-e2e / `159.02 tok/s` sum-dec (`c=4 T=0.0`)** and **`158.96 tok/s` agg-e2e / `196.58 tok/s` sum-dec (`c=8 T=0.0`)** (`151.08 agg / 176.81 sum` at `c=8 T=0.6`) via concurrent batched short-prompt prefill + batched prime step + `M_tot <= 48` batched DSpark with `BM=64` NAX.
+- **`2,987–3,133 tok/s` (4K) / `3,505–3,509 tok/s` (16K) / `3,511 tok/s` (32K) / `3,290 tok/s` (128K)** cold HTTP prefill (`+30.5%` on 16K cold prefill!), **`3/3` cold 16K Needle-in-a-Haystack PASS** (`10%/50%/90%`).
+- **`38.22 ms` (4K) / `47.84 ms` (16K)** warm GPU-resident prefix cache TTFT (**`5.6×` faster** than Python LRU snapshot!), **`383.7 ms` 4K 0-ULP tail-edit (`0ulp_exact=True`)**, and **`494.66 ms` (`0.495 s < 1.0 s`) 128K tail-edit TTFT** (**`77.7×` faster** than 128K cold prefill, recall PASS!).
+- **`23.61 s` cold HTTP ready** (including `5.72 GiB` RAM-resident Engram `e8m0` scales + `2×2M`-row 8-way scan-resistant RowCache), **`294.18 GiB` cold / `294.39 GiB` peak RSS**, **`+0.00 MB` swap delta**.
 
 ---
 
@@ -45,32 +45,61 @@ hf download botdevhq/DeepSeek-V4.1-Flash-1214-MLX-Lossless \
 
 ## What Changes Were Made & Metrics Optimized
 
-### Key Architecture & Move 37 Engineering Breakthroughs
+### Key Architecture & Engineering Breakthroughs
 
-1. **Exact Native MXFP8 + MXFP4 + CSA2 + Engram SSD Offload Engine (`10.2 s` init, `0.00 MB` swap):** Built from scratch in C++20/ObjC++/Metal 4.1 with zero-copy mmap Engram tables + cross-chunk async Engram prefetch and exact NgramHash parity (`0/24` mismatch).
-2. **Wave 1 & 2 — Multi-TG `hc_mixes` (`16×`) & `moe_gate` (`48×`) + Zero-Spill Indirect MoE GEMV:** Cut `B=1` AR latency from `45.3 ms → 21.08 ms` (`2.15×`), `B=6` verify from `69.1 ms → 39.61 ms`, and draft latency from `4.4 ms → 2.56 ms` (boosting `CASE1` DSpark from `67.9 → 141.8 tok/s`).
-3. **Wave 3 — Exact CED 4096-Token NAX Prefill:** Implemented exact `L0..20` encoder + `L21..39` 128-token tail decoder with NAX GEMMs and zero-spill Online-Flash CSA2 (`K_PER_SPLIT=256`), accelerating 4K prefill **`7.6×`** (`345.8 → 2,640.7 tok/s`) and 16K prefill to **`2,732.4 tok/s`** while passing **`3/3` 16K Needle-in-a-Haystack** (fixing the 16K Needle failure observed in Control 0).
-4. **Move 37 #1 — Lossless Unbiased Martingale Bayes-Optimal ConfidenceHead `R*` Pruner (`R* ∈ [2..6]`):** Uses the bundled DSpark `ConfidenceHead` calibrated online via unbiased EMA to pick the verify width maximizing tokens/ms (`CASE0` jumped from `62.7 → 94.5 tok/s`, **`+50.7%`**) with `16/16` bit-exact `AR == DSpark` parity.
-5. **Move 37 #2 — Single-CB Batched Multi-Request DSpark (`c2..c4`, `M_tot <= 24`) + `<BM=32, BN=32>` 1-Read NAX + 256-Thread Parallel Counting-Sort `moe_gate_topk_group`:** Fuses `dspark_append_and_propose_batch` into one CB and pairs it with Multi-Stream Marginal-Cost `R*` pruning, global 384-expert MoE deduplication, and high-occupancy 576-TG `shared_w1/w3` + overlapped `shared_w2` — lifting raw `c4` from `112.0 → 178.3 tok/s` (**`+59.2%`**) and live HTTP `c4` agg-e2e to **`103.29 tok/s`** (beating Control 0's `100.74 tok/s`).
-6. **In-Memory LRU Prefix Cache + Full OpenAI & Anthropic APIs:** Exact & prefix-boundary KV/CSA2/Engram snapshots deliver **`213.9 ms` (4K)** and **`256.9 ms` (16K)** warm TTFT (`22.2×` faster than cold 16K prefill), with full streaming + non-streaming OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`.
+1. **Native C++20 HTTP/SSE Server (`build/ds41-http`) — Zero Python in the Hot Decode Loop:** Native POSIX socket HTTP/1.1 + SSE server, native ByteLevel BPE tokenizer + `NSRegularExpression` pre-tokenizer, OpenAI `/v1/chat/completions` (NS + SSE, Thinking mode) & Anthropic `/v1/messages` (NS + SSE), eliminating Python/FastAPI/uvicorn overhead and jumping live HTTP `c1 T=0.0` median from `73.84 → 98.31 tok/s` (**`+33.1%`**).
+2. **Wave A–C2 Prefill & NAX Kernel Overhaul (`MAX_SEQ=131072`, `MAX_M=8448`):**
+   - Eliminated NAX dynamic-extent bounds-check cliffs (`M=20` `lm_head`: `116.08 ms → 2.59 ms`, **`44.8×`**!).
+   - Fused single-pass split-half FP32 Hyper-Connection mixing (`ds41_hc_mix_nax_fused`: `55.4 → 22.1 ms`, **`2.51×`**).
+   - One-shot pre-dequantized `kv_win_bf16` + `kv_comp_bf16` + Direct-Device Flash NAX CSA2 (`ds41_csa2_flash_nax`), 11+11+10 Radix Top-K sparse indexer (`128K` context with `IDX_BATCH=256`), 4-bucket `8 KiB` single-buffered 4-SG MXFP4 NAX MoE + zero-scatter contiguous W2 (`p_moe_combine_sorted`), and `MAX_M=8448` 2-chunk 16K CED prefill — lifting 16K cold prefill from `2,678 → 3,505–3,509 tok/s` (**`+30.5%`**) and enabling full `128K` cold prefill at **`3,290 tok/s`**.
+3. **Async SSD Engram Streaming (`src/engram.hpp`):** Unconditional `F_NOCACHE=1` + `F_RDAHEAD=0`, `5.72 GiB` RAM-resident `e8m0` scale tables (`-50%` SSD IOPS), scan-resistant `2×2M`-row 8-way RowCache with 2-hit Bloom doorkeeper, 3-pass LSD radix sort/dedup, LBA gap-coalesced `pread`, and 16-thread `QOS_CLASS_USER_INTERACTIVE` P-core pool overlapping `L1`/`L14` and cross-chunk `L1` reads with GPU compute (`0.42–0.74 s` init).
+4. **0-ULP Bit-Exact GPU-Resident Prefix Pool & 128K Tail-Edit Resume (`0.495 s` TTFT!):** 24-slot GPU-resident prefix pool saving exact full checkpoints (`38.2 ms` 4K / `47.8 ms` 16K warm TTFT) plus multi-offset encoder-only checkpoints (`N-256..N-4096`) inside the live `kv_win[0..20]` ring buffer — refilling `L21..39` + `dspark_kv` via CED tail=128 with **`0ulp_exact=True`** on 4K (`383.7 ms`) and **`494.66 ms` (`0.495 s < 1.0 s`)** on 128K tail edits (`77.7×` faster than 128K cold!).
+5. **100% R-Invariant Split-K CSA2 & High-Concurrency Batched DSpark (`c=1..8`, `M_tot <= 48`):**
+   - Fixed `W_slots=128` split boundaries in `ds41_csa2_splitk` guarantee bit-exact **`AR == DSpark` (`exact_match=True`)** while preserving 80-core split-K decode speed.
+   - Concurrent short-prompt batched prefill + batched prime step (`prefill_batch`) + `M_tot <= 48` batched DSpark with `<BM=64, BN=64>` NAX, 3-pick heavy-first MoE weight sharing, Split-K MXFP8 NAX (`9 <= M <= 32`), 2D-grid batched Q8 Markov, and winsorized outlier-resistant `t_ver_ema` calibration — scaling live HTTP `c4` to **`117.75 agg / 159.02 sum`** and `c8` to **`158.96 agg / 196.58 sum tok/s`**.
+   - Root-caused and eliminated a Metal 4 `MTLSharedEvent.signaledValue` tight-polling stall (`1.1–1.8s` spikes when CBs > 44 ms) by pairing `QOS_CLASS_USER_INTERACTIVE` P-core scheduling with native `waitUntilSignaledValue` (`DS41_SPIN_MS=0` default).
 
-### Full Before / After Verified Benchmark Table
+### Full Before / After Verified Benchmark Table (Live HTTP SSE on M5 Ultra 512 GB)
 
-| Metric | Control 0 (`mlx-serve` `--dspark`) | `deepseek-v41-metal` v1 | **Final Winner (Wave 5.2)** | Gain vs Control 0 / v1 |
+| Metric | Control 0 (`mlx-serve` `--dspark`) | `deepseek-v41-metal` Wave 2 (`server.py`) | **Final Winner Wave G (`ds41-http`)** | Gain vs Wave 2 / C0 |
 | :--- | :---: | :---: | :---: | :---: |
-| **Cold Start (HTTP Ready)** | `28.34 s` | `9.32 s` (raw) | **`12.92 s`** (`10.20 s` raw) | **`2.19×` faster than C0** |
-| **RSS / Swap Growth** | `99.4 GiB` (lazy) / `0 MB` | — | **`292.45 GiB` / `+0.00 MB`** | **Pre-wired, `0.00 MB` swap** |
-| **Golden Parity (`AR == DSpark`)** | Reference | `16/16` exact | **`16/16` exact, `43/43` `wo_a`** | **100% Lossless** |
-| **`c1 T=0.0` Peak (HTTP `code`)** | `109.11 tok/s` | `67.9 tok/s` (raw) | **`119.48 tok/s`** (`140.7` raw) | **`+9.5%` HTTP vs C0 / `2.07×` raw vs v1** |
-| **`c1 T=1.0` (HTTP `code`, lossless)** | `98.45 tok/s` | — | **`106.61 tok/s`** | **`+8.3%` vs C0** |
-| **`c1` Raw `CASE0` Bayes-`R*` vs Fixed** | — | `44.0 tok/s` | **`94.5 tok/s`** | **`2.15×` vs v1** |
-| **`c4` Concurrent HTTP SSE (agg-e2e / sum-dec)** | `100.74 / 128.94 tok/s` | — | **`103.29 / 123.48 tok/s`** (`178.3` raw) | **`+2.5%` HTTP agg-e2e vs C0** |
-| **`4K` Cold Prefill (HTTP / Raw C++)** | `2,572.3 tok/s` | `345.8 tok/s` (raw) | **`2,376.7 / 2,640.7 tok/s`** | **`7.64×` raw vs v1** |
-| **`4K` Warm Prefix Cache TTFT** | `266.5 ms` | — | **`213.9 ms`** (`3,776/3,826` cached) | **`1.25×` faster than C0** |
-| **`16K` Cold Prefill (HTTP / Raw C++)** | `4,428.5 tok/s` *(Needle FAIL)* | — | **`2,678.5–2,692.1 / 2,732.4 tok/s`** | **Exact `3/3` Needle PASS** |
-| **`16K` Warm Prefix Cache TTFT** | — | — | **`256.9 ms`** (`15,232/15,296` cached) | **`22.2×` vs cold** |
-| **`16K` Needle-in-a-Haystack (10/50/90%)** | **`FAIL`** | — | **`3/3 PASS`** | **Correctness win vs C0** |
-| **Anthropic `/v1/messages` (NS + SSE)** | — | — | **PASS (`391` / `391`)** | Verified |
+| **Cold Ready / Peak RSS / Swap** | `28.34 s` / `99.4 GiB` / `0 MB` | `12.92 s` / `292.5 GiB` / `0 MB` | **`23.61 s` / `294.39 GiB` / `+0.00 MB`** | Full 128K + 5.72 GiB RAM scales, `0.00 MB` swap |
+| **`AR == DSpark` Parity** | Reference | `16/16` (raw) | **`exact_match=True` (64/64 live HTTP)** | **100% Bit-Exact Lossless** |
+| **`c1 T=0.0` Median / Peak (HTTP SSE)** | `— / 109.11 tok/s` | `73.84 / 119.48 tok/s` | **`98.31 / 118.92 tok/s`** | **`+33.1%` median live HTTP** |
+| **`c1 T=0.6` Median / Peak (HTTP SSE)** | `— / 98.45 tok/s` (T=1.0) | `—` | **`90.08 / 98.83 tok/s`** | **Exact Leviathan/Chen stochastic** |
+| **Thinking Mode (`T=0.6` HTTP SSE)** | `42.4 tok/s` | `75.25 tok/s` | **`80.86 tok/s`** | **`+7.5%` vs W2 / `+90.7%` vs C0** |
+| **`c4 T=0.0` Concurrent (agg / sum)** | `100.74 / 128.94 tok/s` | `103.29 / 123.48 tok/s` | **`117.75 / 159.02 tok/s`** | **`+14.0%` agg / `+28.8%` sum vs W2** |
+| **`c8 T=0.0` Concurrent (agg / sum)** | — | *(max 4 slots)* | **`158.96 / 196.58 tok/s`** | **NEW `c=8` (`151.08 / 176.81` at T=0.6)** |
+| **`4K` Cold Prefill (HTTP)** | `2,572.3 tok/s` | `2,376.7 tok/s` | **`2,986.8–3,132.7 tok/s`** | **`+25.7%` to `+31.8%` vs W2** |
+| **`4K` Warm Prefix Cache TTFT** | `266.5 ms` | `213.9 ms` | **`38.22 ms`** (`4148/4150` cached, `sha_match=True`) | **`5.60×` faster than W2** |
+| **`4K` 0-ULP Tail-Edit TTFT** | — | — | **`383.70 ms`** vs `1,253.4 ms` cold (**`0ulp_exact=True`**) | **`3.27×` faster, 0-ULP bit-exact** |
+| **`16K` Cold Prefill + 3/3 Needle** | `4,428.5 tok/s` *(Needle FAIL)* | `2,678.5–2,692.1 tok/s` | **`3,505.4 med / 3,509.4 peak`** (**`3/3 PASS`**) | **`+30.5%` vs W2, `3/3` Needle PASS** |
+| **`16K` Warm Prefix Cache TTFT** | — | `256.9 ms` | **`47.84 ms`** (`16,438/16,440` cached) | **`5.37×` faster than W2** |
+| **`32K` Cold Prefill (HTTP)** | — | — | **`3,511.1 tok/s`** (`9.33 s`, `pass=True`) | **NEW 32K verified** |
+| **`128K` Cold Prefill (HTTP)** | — | *(max 32K)* | **`3,289.5 tok/s`** (`38.42 s`, `126,376` toks, `pass=True`) | **NEW full 128K context** |
+| **`128K` 0-ULP Tail-Edit TTFT** | — | *(max 32K)* | **`494.66 ms` (`0.495 s < 1.0 s`!)** (`pass=True`) | **`77.7×` faster than 128K cold** |
+| **OpenAI NS + Anthropic `/v1/messages`** | — | PASS | **ALL PASS** (`551`, `391` NS, `391` SSE) | **100% API compatibility** |
+
+---
+
+## Acknowledgements & Credits
+
+Several kernel optimizations, scheduling techniques, and SSD Engram streaming patterns in `deepseek-v41-metal` were directly inspired by or adapted from open-source work and research shared by the Apple Silicon ML community:
+
+- **`@ddalcu` & `@CerebralCoding_` (`mlx-serve` PR #1825)** — Split-half FP32 M5 NAX Hyper-Connection mixing (`hc_mix_nax`), heavy-first 3-pick MoE expert weight sharing, CED chaining, and DSpark verification cost ratios (`1.00 / 1.23 / 1.48 / 1.71 / 1.88 / 1.99`).
+  - X Post: [https://x.com/CerebralCoding_/status/2133554907257192816](https://x.com/CerebralCoding_/status/2133554907257192816)
+  - GitHub PR & Repo: [https://github.com/ddalcu/mlx-serve/pull/1825](https://github.com/ddalcu/mlx-serve/pull/1825) ([`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve))
+- **`@VTX_727` (Ultima Forge)** — 0-ULP bit-exact multi-checkpoint tail-edit resume (`< 1 s` 128K tail-edit TTFT), Causal LPT triangle balance for prefill attention, and 128K Radix-11 sparse indexer design.
+  - X Posts: [https://x.com/VTX_727/status/2133949470618304663](https://x.com/VTX_727/status/2133949470618304663) and [https://x.com/VTX_727/status/2133946902827950130](https://x.com/VTX_727/status/2133946902827950130)
+- **`beamivalice/sushi` (`@beamivalice`, `@STRML`) & `@bebuu_ai`** — High-throughput SSD Engram streaming architecture: RAM-resident `e8m0` scale tables (`PR #550`), unconditional `F_NOCACHE=1` + `F_RDAHEAD=0` + scan-resistant 8-way RowCache with 2-hit Bloom doorkeeper (`PR #553`, `PR #733`), 3-pass LSD radix sort/dedup & early-return cache lookup (`PR #808`), async GPU-overlapped SSD prefetch (`PR #919`, `PR #939`, `PR #1061`), Apple10 sub-96-register occupancy analysis (`PR #1056`, `PR #1059`), and 11+11+10 parallel Radix Top-K (`PR #1187`).
+  - X Post: [https://x.com/bebuu_ai/status/2132725446446100499](https://x.com/bebuu_ai/status/2132725446446100499)
+  - GitHub Repo: [https://github.com/beamivalice/sushi](https://github.com/beamivalice/sushi) (PRs `#550`, `#553`, `#733`, `#808`, `#919`, `#939`, `#1052`, `#1056`, `#1059`, `#1061`, `#1187`)
+- **`@botdevhq`** — `MAX_M = 8192+` large-chunk lossless 128K prefill insights and lossless MLX checkpoint conversion ([`botdevhq/DeepSeek-V4.1-Flash-1214-MLX-Lossless`](https://huggingface.co/botdevhq/DeepSeek-V4.1-Flash-1214-MLX-Lossless)).
+  - X Post: [https://x.com/botdevhq/status/2132619996048273915](https://x.com/botdevhq/status/2132619996048273915)
+  - GitHub Repo: [https://github.com/botdevhq/mlx-serve](https://github.com/botdevhq/mlx-serve)
+- **`@bebuu_ai` & `@bleugreen` (`jundot/omlx`)** — M5 NAX decode/verify benchmarking (`PR #5766`) and clarifying prompt/context copy-lookup (`PR #5779`) vs. pure lossless DSpark speedups.
+  - X Post: [https://x.com/bebuu_ai/status/2128587577728901446](https://x.com/bebuu_ai/status/2128587577728901446)
+  - GitHub Release & PRs: [https://github.com/jundot/omlx/releases/tag/v0.8.5rc1](https://github.com/jundot/omlx/releases/tag/v0.8.5rc1) ([`#5766`](https://github.com/jundot/omlx/pull/5766), [`#5779`](https://github.com/jundot/omlx/pull/5779))
 
 ---
 

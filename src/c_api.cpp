@@ -128,4 +128,132 @@ void ds41_free_prefix(void* handle, uint64_t snap_id) {
     static_cast<DS41Handle*>(handle)->prefix_cache.erase(snap_id);
 }
 
+// ============================================================================
+// Move 37 Round 3 Zero-Copy GPU Sampling & GPU-DMA Prefix Pool C API
+// ============================================================================
+int ds41_prefill_fast(void* handle, int slot, const int32_t* tokens, int total_len,
+                      int capture_dspark, int use_ced, int defer_dspark, int ced_tail_override,
+                      float temperature, float top_p, int top_k, uint64_t* rng_state,
+                      int32_t* out_tok0, int* out_tail_start, int* out_tail_rows) {
+    if (!handle) return -1;
+    auto& eng = static_cast<DS41Handle*>(handle)->eng;
+    float inv_t = (temperature > 0.0f) ? (1.0f / std::max(temperature, 1e-6f)) : 0.0f;
+    bool ok = eng.prefill_slot(slot, tokens, total_len, capture_dspark != 0, nullptr,
+                               use_ced != 0, defer_dspark != 0, ced_tail_override, &inv_t);
+    if (!ok) return -1;
+    uint64_t st = rng_state ? *rng_state : 0x123456789abcdef0ull;
+    int32_t tok = eng.sample_row_exact(0, temperature, top_p, top_k, st);
+    if (rng_state) *rng_state = st;
+    if (out_tok0) *out_tok0 = tok;
+    if (out_tail_start) *out_tail_start = eng.last_prefill_tail_start;
+    if (out_tail_rows) *out_tail_rows = eng.last_prefill_tail_rows;
+    return 0;
+}
+
+int ds41_forward_sample_one(void* handle, int slot, const int32_t* tokens, int M,
+                            int capture_dspark, float temperature, float top_p, int top_k,
+                            uint64_t* rng_state, int32_t* out_tok) {
+    if (!handle) return -1;
+    auto& eng = static_cast<DS41Handle*>(handle)->eng;
+    float inv_t = (temperature > 0.0f) ? (1.0f / std::max(temperature, 1e-6f)) : 0.0f;
+    bool ok = eng.forward_slot(slot, tokens, M, true, false, capture_dspark != 0, false,
+                               nullptr, false, 0, nullptr, 0, 0, &inv_t);
+    if (!ok) return -1;
+    uint64_t st = rng_state ? *rng_state : 0x123456789abcdef0ull;
+    int32_t tok = eng.sample_row_exact(0, temperature, top_p, top_k, st);
+    if (rng_state) *rng_state = st;
+    if (out_tok) *out_tok = tok;
+    return 0;
+}
+
+int ds41_forward_verify_fast(void* handle, int slot, const int32_t* prop, int R,
+                             int capture_dspark, int save_verify_stash,
+                             float temperature, float top_p, int top_k, uint64_t* rng_state,
+                             int32_t* out_emitted, uint8_t* out_acc_flags, int* out_keep) {
+    if (!handle || R <= 0 || R > 32) return -1;
+    auto& eng = static_cast<DS41Handle*>(handle)->eng;
+    float inv_t = (temperature > 0.0f) ? (1.0f / std::max(temperature, 1e-6f)) : 0.0f;
+    float inv_ts[32];
+    for (int i = 0; i < R; ++i) inv_ts[i] = inv_t;
+    bool ok = eng.forward_slot(slot, prop, R, true, true, capture_dspark != 0,
+                               save_verify_stash != 0, nullptr, false, 0, nullptr, 0, 0, inv_ts);
+    if (!ok) return -1;
+    uint64_t st = rng_state ? *rng_state : 0x123456789abcdef0ull;
+    int keep = 0;
+    for (int k = 0; k < R; ++k) {
+        int acc = 0;
+        int32_t draft_tok = (k < R - 1) ? prop[k + 1] : -1;
+        int32_t tok = eng.sample_row_exact(k, temperature, top_p, top_k, st, draft_tok, &acc);
+        out_emitted[keep++] = tok;
+        if (k < R - 1) {
+            out_acc_flags[k] = (uint8_t)acc;
+            if (!acc) break;
+        }
+    }
+    if (rng_state) *rng_state = st;
+    if (out_keep) *out_keep = keep;
+    return 0;
+}
+
+int ds41_forward_batched_verify_fast(void* handle, int n_reqs, const int* slot_ids,
+                                     const int32_t* const* tok_ptrs, const int* lens,
+                                     int capture_dspark, int save_verify_stash,
+                                     const float* temps, const float* top_ps, const int* top_ks,
+                                     uint64_t* rng_states,
+                                     int32_t* out_emitted_flat, uint8_t* out_acc_flat, int* out_keeps) {
+    if (!handle || n_reqs <= 0 || n_reqs > MAX_SLOTS) return -1;
+    auto& eng = static_cast<DS41Handle*>(handle)->eng;
+    float inv_ts[32];
+    int m_tot = 0;
+    for (int r = 0; r < n_reqs; ++r) {
+        float inv_t = (temps[r] > 0.0f) ? (1.0f / std::max(temps[r], 1e-6f)) : 0.0f;
+        for (int k = 0; k < lens[r]; ++k) {
+            if (m_tot < 32) inv_ts[m_tot++] = inv_t;
+        }
+    }
+    bool ok = eng.forward_batched_verify(n_reqs, slot_ids, tok_ptrs, lens,
+                                         capture_dspark != 0, save_verify_stash != 0,
+                                         nullptr, inv_ts);
+    if (!ok) return -1;
+    int off = 0;
+    for (int r = 0; r < n_reqs; ++r) {
+        int R = lens[r];
+        uint64_t st = rng_states[r];
+        int keep = 0;
+        const int32_t* prop = tok_ptrs[r];
+        int32_t* em = out_emitted_flat + r * 8;
+        uint8_t* af = out_acc_flat + r * 8;
+        for (int k = 0; k < R; ++k) {
+            int acc = 0;
+            int32_t draft_tok = (k < R - 1) ? prop[k + 1] : -1;
+            int32_t tok = eng.sample_row_exact(off + k, temps[r], top_ps[r], top_ks[r], st, draft_tok, &acc);
+            em[keep++] = tok;
+            if (k < R - 1) {
+                af[k] = (uint8_t)acc;
+                if (!acc) break;
+            }
+        }
+        rng_states[r] = st;
+        out_keeps[r] = keep;
+        off += R;
+    }
+    return 0;
+}
+
+uint64_t ds41_save_prefix_gpu_at(void* handle, int slot, int target_pos, const int32_t* last3_toks) {
+    if (!handle) return 0;
+    int pidx = static_cast<DS41Handle*>(handle)->eng.save_prefix_gpu_at(slot, target_pos, last3_toks);
+    return (pidx >= 0) ? (uint64_t)(pidx + 1) : 0ull;
+}
+
+int ds41_restore_prefix_gpu(void* handle, int slot, uint64_t snap_id) {
+    if (!handle || snap_id == 0) return -1;
+    return static_cast<DS41Handle*>(handle)->eng.restore_prefix_gpu(slot, (int)(snap_id - 1)) ? 0 : -1;
+}
+
+void ds41_free_prefix_gpu(void* handle, uint64_t snap_id) {
+    if (!handle || snap_id == 0) return;
+    static_cast<DS41Handle*>(handle)->eng.free_prefix_gpu((int)(snap_id - 1));
+}
+
 } // extern "C"

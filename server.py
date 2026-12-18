@@ -219,6 +219,49 @@ class DS41MetalLib:
         self.lib.ds41_free_prefix.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
         self.lib.ds41_free_prefix.restype = None
 
+        c_u64_p = ctypes.POINTER(ctypes.c_uint64)
+        c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+        c_int_p = ctypes.POINTER(ctypes.c_int)
+
+        self.lib.ds41_prefill_fast.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, c_i32_p, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_int, c_u64_p,
+            c_i32_p, c_int_p, c_int_p,
+        ]
+        self.lib.ds41_prefill_fast.restype = ctypes.c_int
+
+        self.lib.ds41_forward_sample_one.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, c_i32_p, ctypes.c_int,
+            ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int,
+            c_u64_p, c_i32_p,
+        ]
+        self.lib.ds41_forward_sample_one.restype = ctypes.c_int
+
+        self.lib.ds41_forward_verify_fast.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, c_i32_p, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int, c_u64_p, c_i32_p, c_u8_p, c_int_p,
+        ]
+        self.lib.ds41_forward_verify_fast.restype = ctypes.c_int
+
+        self.lib.ds41_forward_batched_verify_fast.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, c_int_p,
+            ctypes.POINTER(c_i32_p), c_int_p,
+            ctypes.c_int, ctypes.c_int, c_f32_p, c_f32_p, c_int_p,
+            c_u64_p, c_i32_p, c_u8_p, c_int_p,
+        ]
+        self.lib.ds41_forward_batched_verify_fast.restype = ctypes.c_int
+
+        self.lib.ds41_save_prefix_gpu_at.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, c_i32_p]
+        self.lib.ds41_save_prefix_gpu_at.restype = ctypes.c_uint64
+
+        self.lib.ds41_restore_prefix_gpu.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64]
+        self.lib.ds41_restore_prefix_gpu.restype = ctypes.c_int
+
+        self.lib.ds41_free_prefix_gpu.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        self.lib.ds41_free_prefix_gpu.restype = None
+
         self.handle = self.lib.ds41_create(model_dir.encode("utf-8"), metallib_path.encode("utf-8"))
         if not self.handle:
             raise RuntimeError("ds41_create failed!")
@@ -387,14 +430,19 @@ class GenRequest:
     gen_ids: List[int] = field(default_factory=list)
     prev_keep: int = 0
     prev_tap_off: int = 0
-    rng: np.random.Generator = field(default_factory=np.random.default_rng)
+    rng_state: int = field(default_factory=lambda: int.from_bytes(os.urandom(8), "little") or 0x9E3779B97F4A7C15)
     # Per-request Martingale calibration state for Bayes-Optimal R*
     cal_num: List[float] = field(default_factory=lambda: [2.0, 2.0, 2.0, 2.0, 2.0])
     cal_den: List[float] = field(default_factory=lambda: [2.0, 2.0, 2.0, 2.0, 2.0])
 
+    def __post_init__(self):
+        if self.temperature > 0.0:
+            self.cal_num = [1.5, 1.4, 1.3, 1.2, 1.1]
+            self.cal_den = [2.0, 2.0, 2.0, 2.0, 2.0]
+
 
 class EngineScheduler:
-    def __init__(self, lib: DS41MetalLib, tokenizer, max_prefix_entries: int = 16):
+    def __init__(self, lib: DS41MetalLib, tokenizer, max_prefix_entries: int = 20):
         self.lib = lib
         self.tok = tokenizer
         self.max_prefix_entries = max_prefix_entries
@@ -427,7 +475,7 @@ class EngineScheduler:
         self.stop_flag.set()
         self.worker.join(timeout=10.0)
         for snap_id in list(self.prefix_lru.values()):
-            self.lib.lib.ds41_free_prefix(self.lib.handle, ctypes.c_uint64(snap_id))
+            self.lib.lib.ds41_free_prefix_gpu(self.lib.handle, ctypes.c_uint64(snap_id))
         self.prefix_lru.clear()
 
     def _emit_async(self, req: GenRequest, item: Dict[str, Any]):
@@ -456,19 +504,27 @@ class EngineScheduler:
             self.prefix_lru.move_to_end(tuple(prompt_ids[:best_len]))
         return best_id, best_len
 
-    def _save_prefix_key(self, slot: int, key: Tuple[int, ...]):
-        if len(key) < 32:
+    def _save_prefix_gpu_at(self, slot: int, target_pos: int, prompt_ids: List[int]):
+        if target_pos < 32 or target_pos > len(prompt_ids):
             return
+        key = tuple(prompt_ids[:target_pos])
         if key in self.prefix_lru:
             self.prefix_lru.move_to_end(key)
             return
-        snap_id = int(self.lib.lib.ds41_save_prefix(self.lib.handle, slot))
-        if snap_id == 0:
-            return
-        self.prefix_lru[key] = snap_id
-        while len(self.prefix_lru) > self.max_prefix_entries:
+        while len(self.prefix_lru) >= self.max_prefix_entries:
             _, old_id = self.prefix_lru.popitem(last=False)
-            self.lib.lib.ds41_free_prefix(self.lib.handle, ctypes.c_uint64(old_id))
+            self.lib.lib.ds41_free_prefix_gpu(self.lib.handle, ctypes.c_uint64(old_id))
+        last3 = np.array([
+            prompt_ids[target_pos - 3] if target_pos >= 3 else -1,
+            prompt_ids[target_pos - 2] if target_pos >= 2 else -1,
+            prompt_ids[target_pos - 1] if target_pos >= 1 else -1,
+        ], dtype=np.int32)
+        c_i32_p = ctypes.POINTER(ctypes.c_int32)
+        snap_id = int(self.lib.lib.ds41_save_prefix_gpu_at(
+            self.lib.handle, slot, target_pos, last3.ctypes.data_as(c_i32_p)
+        ))
+        if snap_id != 0:
+            self.prefix_lru[key] = snap_id
 
     def _flush_pending_dspark(self, active: List[GenRequest]):
         """Flush any buffered dspark_tap_buf rows BEFORE a new prefill overwrites dspark_tap_buf!"""
@@ -483,59 +539,44 @@ class EngineScheduler:
         snap_id, cached_len = self._find_best_prefix(req.prompt_ids)
         self.lib.lib.ds41_reset_slot(self.lib.handle, slot)
         if snap_id is not None and cached_len > 0:
-            rc = self.lib.lib.ds41_restore_prefix(self.lib.handle, slot, ctypes.c_uint64(snap_id))
+            rc = self.lib.lib.ds41_restore_prefix_gpu(self.lib.handle, slot, ctypes.c_uint64(snap_id))
             if rc == 0:
                 req.cached_tokens = cached_len
             else:
                 cached_len = 0
 
         rem = req.prompt_ids[cached_len:]
-        c_f32_p = ctypes.POINTER(ctypes.c_float)
+        n_total = len(req.prompt_ids)
         c_i32_p = ctypes.POINTER(ctypes.c_int32)
-        lg_ptr = self.lib.logits_buf.ctypes.data_as(c_f32_p)
+        rem_arr = np.asarray(rem, dtype=np.int32)
 
-        if cached_len == 0 and len(rem) >= 320:
-            # Save an aligned 64-tok boundary snapshot >=32 tokens before the end so BOTH identical prompts
-            # AND shared-document follow-up queries (different question at end) hit ~98% prefix cache!
-            cut = ((len(rem) - 32) // 64) * 64
-            head_arr = np.asarray(rem[:cut], dtype=np.int32)
-            rc = self.lib.lib.ds41_prefill(
-                self.lib.handle, slot, head_arr.ctypes.data_as(c_i32_p), len(head_arr), 1, 1, lg_ptr
-            )
-            if rc != 0:
-                raise RuntimeError("ds41_prefill head failed")
-            self._save_prefix_key(slot, tuple(req.prompt_ids[:cut]))
-            tail_arr = np.asarray(rem[cut:], dtype=np.int32)
-            rc = self.lib.lib.ds41_prefill(
-                self.lib.handle, slot, tail_arr.ctypes.data_as(c_i32_p), len(tail_arr), 1, 0, lg_ptr
-            )
-            if rc != 0:
-                raise RuntimeError("ds41_prefill tail failed")
-        elif cached_len == 0 and len(rem) >= 64:
-            head_arr = np.asarray(rem[:-1], dtype=np.int32)
-            rc = self.lib.lib.ds41_prefill(
-                self.lib.handle, slot, head_arr.ctypes.data_as(c_i32_p), len(head_arr), 1, 1, lg_ptr
-            )
-            if rc != 0:
-                raise RuntimeError("ds41_prefill failed")
-            self._save_prefix_key(slot, tuple(req.prompt_ids[:-1]))
-            last_arr = np.asarray(rem[-1:], dtype=np.int32)
-            rc = self.lib.lib.ds41_forward(
-                self.lib.handle, slot, last_arr.ctypes.data_as(c_i32_p), 1, 1, 0, 1, 0, lg_ptr
-            )
-            if rc != 0:
-                raise RuntimeError("ds41_forward tail failed")
-            self.lib.lib.ds41_dspark_append(self.lib.handle, slot, 1, 0)
-        else:
-            rem_arr = np.asarray(rem, dtype=np.int32)
-            rc = self.lib.lib.ds41_prefill(
-                self.lib.handle, slot, rem_arr.ctypes.data_as(c_i32_p), len(rem_arr), 1, 1, lg_ptr
-            )
-            if rc != 0:
-                raise RuntimeError("ds41_prefill failed")
+        # Single-pass cold prefill (ZERO mid-prefill split, ZERO pre-TTFT prefix copy, ZERO pre-TTFT dspark append!)
+        # For cold prompts >= 384 tokens, use ced_tail_override=288 so BOTH 64-aligned (N-96) doc checkpoint
+        # AND (N-1)&~1 exact checkpoint are 100% covered in ONE pass and saved AFTER emitting tok0!
+        use_dual_ckpt = (cached_len == 0 and n_total >= 384)
+        use_exact_ckpt = (cached_len == 0 and 64 <= n_total < 384)
+        ced_tail_ov = 288 if use_dual_ckpt else 0
+        use_ced = 1 if (cached_len > 0 or n_total >= 384) else 0
 
-        # Emit first token immediately (TTFT!)
-        tok0 = sample_token(self.lib.logits_buf[0], req.temperature, req.top_p, req.top_k, req.rng)
+        rng_c = ctypes.c_uint64(req.rng_state)
+        tok0_c = ctypes.c_int32(0)
+        tail_start_c = ctypes.c_int(0)
+        tail_rows_c = ctypes.c_int(0)
+
+        rc = self.lib.lib.ds41_prefill_fast(
+            self.lib.handle, slot, rem_arr.ctypes.data_as(c_i32_p), len(rem_arr),
+            1, use_ced, 1, ced_tail_ov,
+            ctypes.c_float(req.temperature), ctypes.c_float(req.top_p), ctypes.c_int(req.top_k),
+            ctypes.byref(rng_c), ctypes.byref(tok0_c), ctypes.byref(tail_start_c), ctypes.byref(tail_rows_c),
+        )
+        if rc != 0:
+            raise RuntimeError("ds41_prefill_fast failed")
+        req.rng_state = rng_c.value
+        tok0 = int(tok0_c.value)
+        tail_start = int(tail_start_c.value)
+        tail_rows = int(tail_rows_c.value)
+
+        # Emit first token IMMEDIATELY BEFORE saving prefix caches or appending DSpark (minimum TTFT!)
         req.gen_ids.append(tok0)
         self.total_emitted += 1
         done = (tok0 in STOP_IDS) or (len(req.gen_ids) >= req.max_tokens)
@@ -545,18 +586,56 @@ class EngineScheduler:
             "cached_tokens": req.cached_tokens,
             "finish_reason": ("stop" if tok0 in STOP_IDS else "length") if done else None,
         })
+
+        # Now finalize deferred DSpark append + GPU DMA dual prefix checkpoints (~0.4 ms each!)
+        if use_dual_ckpt:
+            cut_doc = ((n_total - 96) // 64) * 64
+            cut_exact = (n_total - 1) & ~1
+            if cut_doc >= tail_start + 128 and cut_doc < cut_exact:
+                n1 = cut_doc - tail_start
+                self.lib.lib.ds41_dspark_append(self.lib.handle, slot, n1, 0)
+                self._save_prefix_gpu_at(slot, cut_doc, req.prompt_ids)
+                n2 = cut_exact - cut_doc
+                self.lib.lib.ds41_dspark_append(self.lib.handle, slot, n2, n1)
+                self._save_prefix_gpu_at(slot, cut_exact, req.prompt_ids)
+                if not done:
+                    n3 = n_total - cut_exact
+                    if n3 > 0:
+                        self.lib.lib.ds41_dspark_append(self.lib.handle, slot, n3, n1 + n2)
+            else:
+                n1 = cut_exact - tail_start
+                if n1 > 0:
+                    self.lib.lib.ds41_dspark_append(self.lib.handle, slot, n1, 0)
+                self._save_prefix_gpu_at(slot, cut_exact, req.prompt_ids)
+                if not done and n_total > cut_exact:
+                    self.lib.lib.ds41_dspark_append(self.lib.handle, slot, n_total - cut_exact, max(0, n1))
+        elif use_exact_ckpt:
+            cut_exact = (n_total - 1) & ~1
+            self.lib.lib.ds41_dspark_append(self.lib.handle, slot, cut_exact, 0)
+            self._save_prefix_gpu_at(slot, cut_exact, req.prompt_ids)
+            if not done and n_total > cut_exact:
+                self.lib.lib.ds41_dspark_append(self.lib.handle, slot, n_total - cut_exact, cut_exact)
+        else:
+            if not done and tail_rows > 0:
+                self.lib.lib.ds41_dspark_append(self.lib.handle, slot, tail_rows, 0)
+
         if done:
             req.prev_keep = -1  # sentinel: already finished
             return
 
-        # Prime DSpark with tok0 (1-tok AR step) so DSpark KV cache is synchronized up to tok0!
+        # Prime DSpark with tok0 (1-tok AR step, zero logits copy!) so DSpark KV cache is synchronized up to tok0!
         tok0_arr = np.asarray([tok0], dtype=np.int32)
-        rc = self.lib.lib.ds41_forward(
-            self.lib.handle, slot, tok0_arr.ctypes.data_as(c_i32_p), 1, 1, 0, 1, 0, lg_ptr
+        rng_c = ctypes.c_uint64(req.rng_state)
+        tok1_c = ctypes.c_int32(0)
+        rc = self.lib.lib.ds41_forward_sample_one(
+            self.lib.handle, slot, tok0_arr.ctypes.data_as(c_i32_p), 1, 1,
+            ctypes.c_float(req.temperature), ctypes.c_float(req.top_p), ctypes.c_int(req.top_k),
+            ctypes.byref(rng_c), ctypes.byref(tok1_c),
         )
         if rc != 0:
-            raise RuntimeError("ds41_forward prime failed")
-        tok1 = sample_token(self.lib.logits_buf[0], req.temperature, req.top_p, req.top_k, req.rng)
+            raise RuntimeError("ds41_forward_sample_one prime failed")
+        req.rng_state = rng_c.value
+        tok1 = int(tok1_c.value)
         req.gen_ids.append(tok1)
         self.total_emitted += 1
         done = (tok1 in STOP_IDS) or (len(req.gen_ids) >= req.max_tokens)
@@ -653,12 +732,17 @@ class EngineScheduler:
                 req = active[0]
                 rem_budget = req.max_tokens - len(req.gen_ids)
                 if rem_budget <= 1:
-                    # Final 1-token exact step
+                    # Final 1-token exact step (zero logits copy!)
                     tok_arr = np.asarray([req.gen_ids[-1]], dtype=np.int32)
-                    self.lib.lib.ds41_forward(
-                        self.lib.handle, req.slot, tok_arr.ctypes.data_as(c_i32_p), 1, 1, 0, 0, 0, lg_ptr
+                    rng_c = ctypes.c_uint64(req.rng_state)
+                    nxt_c = ctypes.c_int32(0)
+                    self.lib.lib.ds41_forward_sample_one(
+                        self.lib.handle, req.slot, tok_arr.ctypes.data_as(c_i32_p), 1, 0,
+                        ctypes.c_float(req.temperature), ctypes.c_float(req.top_p), ctypes.c_int(req.top_k),
+                        ctypes.byref(rng_c), ctypes.byref(nxt_c),
                     )
-                    nxt = sample_token(self.lib.logits_buf[0], req.temperature, req.top_p, req.top_k, req.rng)
+                    req.rng_state = rng_c.value
+                    nxt = int(nxt_c.value)
                     req.gen_ids.append(nxt)
                     self.total_emitted += 1
                     self._emit_async(req, {
@@ -685,23 +769,31 @@ class EngineScheduler:
 
                 # Bayes-Optimal Martingale Verify Length Pruner (R* in [2, max_b + 1])!
                 R = self._choose_bayes_r(req, conf, max_b + 1)
+                emitted_buf = np.zeros(8, dtype=np.int32)
+                acc_buf = np.zeros(8, dtype=np.uint8)
+                keep_c = ctypes.c_int(0)
+                rng_c = ctypes.c_uint64(req.rng_state)
+                c_u8_p = ctypes.POINTER(ctypes.c_uint8)
                 tv0 = time.perf_counter()
-                rc = self.lib.lib.ds41_forward(
-                    self.lib.handle, req.slot, prop.ctypes.data_as(c_i32_p), R, 1, 1, 1, 1, lg_ptr
+                rc = self.lib.lib.ds41_forward_verify_fast(
+                    self.lib.handle, req.slot, prop.ctypes.data_as(c_i32_p), R, 1, 1,
+                    ctypes.c_float(req.temperature), ctypes.c_float(req.top_p), ctypes.c_int(req.top_k),
+                    ctypes.byref(rng_c), emitted_buf.ctypes.data_as(c_i32_p),
+                    acc_buf.ctypes.data_as(c_u8_p), ctypes.byref(keep_c),
                 )
                 dt_ver = (time.perf_counter() - tv0) * 1000.0
                 if rc != 0:
-                    self._emit_async(req, {"type": "error", "error": "ds41_forward verify failed"})
+                    self._emit_async(req, {"type": "error", "error": "ds41_forward_verify_fast failed"})
                     free_slots.append(req.slot)
                     active.clear()
                     continue
                 self.t_ver_ema[R] = 0.75 * self.t_ver_ema[R] + 0.25 * dt_ver
-
-                emitted, acc_flags = verify_spec_exact(
-                    self.lib.logits_buf[:R], prop, R, req.temperature, req.top_p, req.top_k, req.rng
-                )
+                req.rng_state = rng_c.value
+                keep = int(keep_c.value)
+                emitted = [int(emitted_buf[i]) for i in range(keep)]
+                n_acc_flags = min(keep, R - 1)
+                acc_flags = [bool(acc_buf[i]) for i in range(n_acc_flags)]
                 self._update_cal(req, conf, acc_flags)
-                keep = len(emitted)
                 if keep < R:
                     self.lib.lib.ds41_rollback(self.lib.handle, req.slot, keep)
                 req.prev_tap_off = 0
@@ -824,10 +916,20 @@ class EngineScheduler:
                 slot_arr = (ctypes.c_int * n_reqs)(*[r.slot for r in active])
                 len_arr = (ctypes.c_int * n_reqs)(*lens)
                 ptr_arr = (c_i32_p * n_reqs)(*[props_flat[i].ctypes.data_as(c_i32_p) for i in range(n_reqs)])
+                temp_arr = (ctypes.c_float * n_reqs)(*[r.temperature for r in active])
+                topp_arr = (ctypes.c_float * n_reqs)(*[r.top_p for r in active])
+                topk_arr = (ctypes.c_int * n_reqs)(*[r.top_k for r in active])
+                rng_arr = (ctypes.c_uint64 * n_reqs)(*[r.rng_state for r in active])
+                em_flat = np.zeros((n_reqs, 8), dtype=np.int32)
+                ac_flat = np.zeros((n_reqs, 8), dtype=np.uint8)
+                keep_arr = (ctypes.c_int * n_reqs)()
+                c_u8_p = ctypes.POINTER(ctypes.c_uint8)
 
                 tv0 = time.perf_counter()
-                rc = self.lib.lib.ds41_forward_batched_verify(
-                    self.lib.handle, n_reqs, slot_arr, ptr_arr, len_arr, 1, 1, lg_ptr
+                rc = self.lib.lib.ds41_forward_batched_verify_fast(
+                    self.lib.handle, n_reqs, slot_arr, ptr_arr, len_arr, 1, 1,
+                    temp_arr, topp_arr, topk_arr, rng_arr,
+                    em_flat.ctypes.data_as(c_i32_p), ac_flat.ctypes.data_as(c_u8_p), keep_arr,
                 )
                 dt_ver_b = (time.perf_counter() - tv0) * 1000.0
                 if rc == 0 and m_tot >= 4:
@@ -836,7 +938,7 @@ class EngineScheduler:
                     self.t_batch_per_tok = max(1.5, min(6.0, self.t_batch_per_tok + 0.015 * err * (m_tot / 16.0)))
                 if rc != 0:
                     for r in active:
-                        self._emit_async(r, {"type": "error", "error": "ds41_forward_batched_verify failed"})
+                        self._emit_async(r, {"type": "error", "error": "ds41_forward_batched_verify_fast failed"})
                         free_slots.append(r.slot)
                     active.clear()
                     continue
@@ -846,13 +948,13 @@ class EngineScheduler:
                 self.total_cycles += 1
                 for idx, r in enumerate(active):
                     R = lens[idx]
-                    emitted, acc_flags = verify_spec_exact(
-                        self.lib.logits_buf[off : off + R], props_flat[idx], R,
-                        r.temperature, r.top_p, r.top_k, r.rng,
-                    )
+                    r.rng_state = rng_arr[idx]
+                    keep = int(keep_arr[idx])
+                    emitted = [int(em_flat[idx, i]) for i in range(keep)]
+                    n_acc_flags = min(keep, R - 1)
+                    acc_flags = [bool(ac_flat[idx, i]) for i in range(n_acc_flags)]
                     if R > 1:
                         self._update_cal(r, confs_flat[idx], acc_flags)
-                    keep = len(emitted)
                     if keep < R:
                         self.lib.lib.ds41_rollback(self.lib.handle, r.slot, keep)
                     r.prev_tap_off = off

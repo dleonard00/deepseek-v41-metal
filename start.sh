@@ -76,12 +76,28 @@ ensure_built() {
         echo "Set MODEL_DIR or pass --model /path/to/DeepSeek-V4.1-Flash-1214-MLX-Lossless" >&2
         return 1
     fi
-    if [[ ! -x "$PYTHON_BIN" ]]; then
-        echo "Creating .venv with uv..."
-        (cd "$DIR" && uv sync)
+    if [[ ! -f "$DIR/build/ds41-http" || ! -f "$DIR/build/ds41.metallib" ]]; then
+        make -C "$DIR" -j4 build/ds41.metallib build/ds41-http
     fi
-    if [[ ! -f "$DIR/build/libds41_metal.dylib" || ! -f "$DIR/build/ds41.metallib" ]]; then
-        make -C "$DIR" -j8 build/ds41.metallib build/libds41_metal.dylib
+    if [[ ! -f "$DIR/build/engram_meta.bin" ]]; then
+        if [[ ! -x "$PYTHON_BIN" ]]; then
+            (cd "$DIR" && uv sync)
+        fi
+        "$PYTHON_BIN" -c "
+import struct, numpy as np
+from pathlib import Path
+from server import build_engram_meta
+from transformers import AutoTokenizer
+m = Path('$MODEL_DIR')
+tok = AutoTokenizer.from_pretrained(str(m))
+em = build_engram_meta(m, tok, Path('$DIR/build/engram_meta.npz'))
+with open('$DIR/build/engram_meta.bin', 'wb') as f:
+    f.write(struct.pack('<4sIqq', b'ENGM', 1, len(em['token_map']), int(em['pad_id'])))
+    f.write(em['token_map'].tobytes())
+    f.write(em['primes'].tobytes())
+    f.write(em['multipliers'].tobytes())
+    f.write(em['offsets'].tobytes())
+"
     fi
 }
 
@@ -91,12 +107,23 @@ cmd_start() {
         return 0
     fi
     ensure_built
-    nohup "$PYTHON_BIN" "$DIR/server.py" \
-        --model-dir "$MODEL_DIR" \
-        --model-id "$MODEL_ID" \
-        --host "$HOST" \
-        --port "$PORT" \
-        >"$LOGFILE" 2>&1 &
+    if [[ "${DS41_SERVER:-native}" == "python" ]]; then
+        nohup "$PYTHON_BIN" "$DIR/server.py" \
+            --model-dir "$MODEL_DIR" \
+            --model-id "$MODEL_ID" \
+            --host "$HOST" \
+            --port "$PORT" \
+            >"$LOGFILE" 2>&1 &
+    else
+        nohup "$DIR/build/ds41-http" \
+            --model-dir "$MODEL_DIR" \
+            --metallib "$DIR/build/ds41.metallib" \
+            --engram-bin "$DIR/build/engram_meta.bin" \
+            --model-id "$MODEL_ID" \
+            --host "$HOST" \
+            --port "$PORT" \
+            >"$LOGFILE" 2>&1 &
+    fi
     echo $! >"$PIDFILE"
     for _ in $(seq 1 180); do
         if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
@@ -153,6 +180,6 @@ case "$cmd" in
     stop)    cmd_stop ;;
     restart) cmd_stop; sleep 2; cmd_start ;;
     status)  cmd_status ;;
-    run)     ensure_built && exec "$PYTHON_BIN" "$DIR/server.py" --model-dir "$MODEL_DIR" --model-id "$MODEL_ID" --host "$HOST" --port "$PORT" ;;
+    run)     ensure_built && exec "$DIR/build/ds41-http" --model-dir "$MODEL_DIR" --metallib "$DIR/build/ds41.metallib" --engram-bin "$DIR/build/engram_meta.bin" --model-id "$MODEL_ID" --host "$HOST" --port "$PORT" ;;
     *)       usage >&2; exit 2 ;;
 esac
