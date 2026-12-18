@@ -1,0 +1,13 @@
+[project]
+name = "deepseek-v41-metal"
+version = "0.1.0"
+description = "Bare-Metal Metal 4.1 + NAX + CED + DSpark Inference Engine for DeepSeek-V4.1-Flash on Apple M5 Ultra"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "transformers",
+    "tokenizers",
+    "numpy",
+    "jinja2",
+]

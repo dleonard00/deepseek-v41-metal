@@ -1,0 +1,38 @@
+CXX      = xcrun -sdk macosx clang++
+OBJCXX   = xcrun -sdk macosx clang++
+METAL    = xcrun -sdk macosx metal
+METALLIB = xcrun -sdk macosx metallib
+
+CXXFLAGS    = -O3 -std=c++20 -arch arm64 -DACCELERATE_NEW_LAPACK -I native -I src
+OBJCXXFLAGS = -O3 -std=c++20 -fobjc-arc -arch arm64 -I native
+METALFLAGS  = -std=metal4.1 -O3 -I metal
+LDFLAGS     = -lpthread -framework Metal -framework Foundation -framework Accelerate
+
+all: build/ds41.metallib build/libds41_metal.dylib build/ds41-test
+
+build:
+	mkdir -p build
+
+build/kernels_ds41.air: metal/kernels_ds41.metal metal/common.metal | build
+	$(METAL) $(METALFLAGS) -c metal/kernels_ds41.metal -o $@
+
+build/ds41.metallib: build/kernels_ds41.air
+	$(METALLIB) $< -o $@
+
+build/metal_bridge.o: native/metal_bridge.mm native/metal_bridge.h | build
+	$(OBJCXX) $(OBJCXXFLAGS) -fPIC -c native/metal_bridge.mm -o $@
+
+build/c_api.o: src/c_api.cpp src/engine.hpp src/weights.hpp src/engram.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
+	$(CXX) $(CXXFLAGS) -fPIC -c src/c_api.cpp -o $@
+
+build/libds41_metal.dylib: build/c_api.o build/metal_bridge.o
+	$(CXX) $(CXXFLAGS) -shared $^ $(LDFLAGS) -o $@
+
+build/test_main.o: src/test_main.cpp src/engine.hpp src/weights.hpp src/engram.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
+	$(CXX) $(CXXFLAGS) -c src/test_main.cpp -o $@
+
+build/ds41-test: build/test_main.o build/metal_bridge.o
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
+
+clean:
+	rm -rf build
