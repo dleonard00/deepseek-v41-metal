@@ -46,6 +46,7 @@ static constexpr size_t CONST_SLOT_SIZE = CONST_RING_SIZE / CMD_RING;
 struct MMContext {
     id<MTLDevice> device;
     id<MTLLibrary> library;
+    std::vector<id<MTLLibrary>> extra_libs;
     id<MTL4CommandQueue> queue;
     id<MTL4CommandAllocator> allocators[CMD_RING];
     id<MTL4CommandBuffer> cmdbufs[CMD_RING];
@@ -133,14 +134,92 @@ MMContext* mm_init(const char* metallib_path) {
 
         NSError* err = nil;
         id<MTLLibrary> lib = nil;
-        if (metallib_path && metallib_path[0] != '\0') {
+        std::vector<id<MTLLibrary>> extra_libs;
+        const char* rt_env = getenv("DS41_RUNTIME_METAL");
+        bool force_rt = (rt_env != nullptr && strcmp(rt_env, "0") != 0 && rt_env[0] != '\0');
+        if (!force_rt && metallib_path && metallib_path[0] != '\0' && access(metallib_path, R_OK) == 0) {
             NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_path]];
             lib = [dev newLibraryWithURL:url error:&err];
             if (!lib) {
-                fprintf(stderr, "[metal] Failed to load metallib '%s': %s\n",
+                fprintf(stderr, "[metal] Failed to load metallib '%s': %s (trying runtime Metal 4.1 fallback)\n",
                         metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
+            }
+        }
+        if (!lib) {
+            // Zero-Xcode runtime Metal 4.1 .metal compilation fallback (parallel across shader TUs)
+            NSFileManager* fm = [NSFileManager defaultManager];
+            NSMutableArray<NSString*>* cand_dirs = [NSMutableArray array];
+            if (metallib_path && metallib_path[0] != '\0') {
+                NSString* mp = [NSString stringWithUTF8String:metallib_path];
+                NSString* parent = [mp stringByDeletingLastPathComponent];
+                [cand_dirs addObject:[[parent stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"metal"]];
+                [cand_dirs addObject:[parent stringByAppendingPathComponent:@"metal"]];
+            }
+            [cand_dirs addObject:[[fm currentDirectoryPath] stringByAppendingPathComponent:@"metal"]];
+            NSString* metal_dir = nil;
+            for (NSString* d in cand_dirs) {
+                if ([fm fileExistsAtPath:[d stringByAppendingPathComponent:@"common.metal"]] &&
+                    [fm fileExistsAtPath:[d stringByAppendingPathComponent:@"kernels_ds41.metal"]]) {
+                    metal_dir = d;
+                    break;
+                }
+            }
+            if (!metal_dir) {
+                fprintf(stderr, "[metal] Metallib '%s' unavailable and metal/ source dir not found\n",
+                        metallib_path ? metallib_path : "");
                 return nullptr;
             }
+            uint64_t t0 = monotonic_ns();
+            NSString* common_src = [NSString stringWithContentsOfFile:[metal_dir stringByAppendingPathComponent:@"common.metal"]
+                                                             encoding:NSUTF8StringEncoding error:&err];
+            if (!common_src) {
+                fprintf(stderr, "[metal] Failed to read common.metal: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown");
+                return nullptr;
+            }
+            NSArray<NSString*>* tu_files = @[@"kernels_ds41.metal", @"kernels_r6.metal", @"kernels_r7.metal"];
+            const size_t n_tu = tu_files.count;
+            std::vector<id<MTLLibrary>> built(n_tu, nil);
+            id<MTLLibrary> __strong* built_p = built.data();
+            std::atomic<bool> any_fail{false};
+            std::atomic<bool>* any_fail_p = &any_fail;
+            dispatch_apply(n_tu, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                @autoreleasepool {
+                    NSError* lerr = nil;
+                    NSString* path = [metal_dir stringByAppendingPathComponent:tu_files[i]];
+                    NSString* raw = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&lerr];
+                    if (!raw) {
+                        fprintf(stderr, "[metal] Runtime read failed for %s: %s\n",
+                                path.UTF8String, lerr ? lerr.localizedDescription.UTF8String : "unknown");
+                        any_fail_p->store(true);
+                        return;
+                    }
+                    NSString* src = [raw stringByReplacingOccurrencesOfString:@"#include \"common.metal\""
+                                                                   withString:common_src];
+                    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+                    opts.languageVersion = (MTLLanguageVersion)((4 << 16) | 1); // Metal 4.1
+                    opts.mathMode = MTLMathModeFast;
+                    id<MTLLibrary> l = [dev newLibraryWithSource:src options:opts error:&lerr];
+                    if (!l) {
+                        fprintf(stderr, "[metal] Runtime Metal 4.1 compile failed for %s: %s\n",
+                                tu_files[i].UTF8String, lerr ? lerr.localizedDescription.UTF8String : "unknown");
+                        any_fail_p->store(true);
+                        return;
+                    }
+                    built_p[i] = l;
+                }
+            });
+            if (any_fail.load() || !built[0]) {
+                return nullptr;
+            }
+            lib = built[0];
+            for (size_t i = 1; i < n_tu; ++i) {
+                if (built[i]) extra_libs.push_back(built[i]);
+            }
+            double rt_ms = (monotonic_ns() - t0) / 1e6;
+            printf("[metal] Zero-Xcode runtime Metal 4.1 compiled %zu shader TUs from '%s' in %.0f ms\n",
+                   n_tu, metal_dir.UTF8String, rt_ms);
+            fflush(stdout);
         }
 
         MTL4CommandQueueDescriptor* qdesc = [[MTL4CommandQueueDescriptor alloc] init];
@@ -186,6 +265,7 @@ MMContext* mm_init(const char* metallib_path) {
         MMContext* ctx = new MMContext();
         ctx->device = dev;
         ctx->library = lib;
+        ctx->extra_libs = std::move(extra_libs);
         ctx->queue = queue;
         for (int i = 0; i < CMD_RING; i++) {
             ctx->allocators[i] = allocs[i];
@@ -314,6 +394,7 @@ void mm_destroy(MMContext* ctx) {
         ctx->residency = nil;
         ctx->listener = nil;
         ctx->event = nil;
+        ctx->extra_libs.clear();
         ctx->library = nil;
         ctx->device = nil;
         pthread_mutex_destroy(&ctx->queue_lock);
@@ -453,7 +534,11 @@ int mm_get_vm_stats(MMVmStats* out_stats) {
 MMPipeline* mm_pipeline_create(MMContext* ctx, const char* fn_name) {
     if (!ctx || !ctx->library || !fn_name) return nullptr;
     @autoreleasepool {
-        id<MTLFunction> fn = [ctx->library newFunctionWithName:[NSString stringWithUTF8String:fn_name]];
+        NSString* ns_name = [NSString stringWithUTF8String:fn_name];
+        id<MTLFunction> fn = [ctx->library newFunctionWithName:ns_name];
+        for (size_t i = 0; !fn && i < ctx->extra_libs.size(); ++i) {
+            fn = [ctx->extra_libs[i] newFunctionWithName:ns_name];
+        }
         if (!fn) {
             fprintf(stderr, "[metal] Function '%s' not found in metallib\n", fn_name);
             return nullptr;

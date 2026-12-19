@@ -287,6 +287,7 @@ struct EngramDirectTable {
     // RAM-resident e8m0 scale table ([n_rows, 8] = 2.86 GiB/table -> -50% SSD IOPS!)
     std::vector<uint8_t> scale_ram;
     EngramRowCache cache;
+    std::vector<uint8_t> uw_scratch; // Persistent zero-fault pread buffer (eliminates 25MB vm_fault/chunk!)
 
     static bool parse_offset(const std::string& hdr, const std::string& key, size_t& out_start, size_t& out_end, int64_t& out_rows) {
         std::string needle = "\"" + key + "\"";
@@ -463,12 +464,13 @@ struct EngramDirectTable {
         }
 
         int n_uniq = (int)uniq_rows.size();
-        std::vector<uint8_t> uw((size_t)n_uniq * 256u);
+        size_t need_b = (size_t)n_uniq * 256u;
+        if (uw_scratch.size() < need_b) uw_scratch.resize(need_b);
 
         // 4. Parallel F_NOCACHE pread on persistent 24-thread pool!
-        pool.read_rows(fd, weight_off, uniq_rows.data(), n_uniq, uw.data());
+        pool.read_rows(fd, weight_off, uniq_rows.data(), n_uniq, uw_scratch.data());
 
-        // 5. Scatter unique rows to all missed positions & admit into RowCache!
+        // 5. Scatter unique rows to all missed positions & admit hot decode/short rows into RowCache!
         int u = -1;
         prev_r = 0xFFFFFFFFu;
         for (size_t i = 0; i < misses.size(); ++i) {
@@ -478,13 +480,13 @@ struct EngramDirectTable {
                 ++u;
                 prev_r = r;
             }
-            std::memcpy(out_w + (size_t)pos * 256u, uw.data() + (size_t)u * 256u, 256u);
+            std::memcpy(out_w + (size_t)pos * 256u, uw_scratch.data() + (size_t)u * 256u, 256u);
         }
 
         if (cache.enabled) {
             std::lock_guard<std::mutex> lk(cache.cache_mtx);
             for (int k = 0; k < n_uniq; ++k) {
-                cache.insert_locked(uniq_rows[k], uw.data() + (size_t)k * 256u);
+                cache.insert_locked(uniq_rows[k], uw_scratch.data() + (size_t)k * 256u);
             }
         }
     }
@@ -512,19 +514,23 @@ struct EngramEngine {
     std::condition_variable bg_cv;
     bool bg_stop = false;
     bool bg_busy = false;
+    bool bg_primary_done = true;
     int bg_table = -1;
     std::vector<int64_t> bg_rows;
     uint8_t* bg_out_w = nullptr;
     uint8_t* bg_out_s = nullptr;
+    int bg_chain_table = -1;
+    std::vector<int64_t> bg_chain_rows;
+    uint8_t* bg_chain_out_w = nullptr;
+    uint8_t* bg_chain_out_s = nullptr;
 
     void start_worker() {
         read_pool.start();
         bg_thread = std::thread([this]() {
             while (true) {
-                int tbl;
-                std::vector<int64_t> rows;
-                uint8_t* ow;
-                uint8_t* os;
+                int tbl, ctbl;
+                std::vector<int64_t> rows, crows;
+                uint8_t *ow, *os, *cow, *cos;
                 {
                     std::unique_lock<std::mutex> lk(bg_mtx);
                     bg_cv.wait(lk, [&]() { return bg_stop || bg_busy; });
@@ -533,12 +539,25 @@ struct EngramEngine {
                     rows = std::move(bg_rows);
                     ow = bg_out_w;
                     os = bg_out_s;
+                    ctbl = bg_chain_table;
+                    crows = std::move(bg_chain_rows);
+                    cow = bg_chain_out_w;
+                    cos = bg_chain_out_s;
                 }
                 if (tbl >= 0 && tbl < N_TABLES) {
                     tables[tbl].gather_rows(read_pool, rows.data(), (int)rows.size(), ow, os);
                 }
+                if (ctbl >= 0 && ctbl < N_TABLES && !crows.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(bg_mtx);
+                        bg_primary_done = true;
+                    }
+                    bg_cv.notify_all();
+                    tables[ctbl].gather_rows(read_pool, crows.data(), (int)crows.size(), cow, cos);
+                }
                 {
                     std::lock_guard<std::mutex> lk(bg_mtx);
+                    bg_primary_done = true;
                     bg_busy = false;
                 }
                 bg_cv.notify_all();
@@ -561,6 +580,7 @@ struct EngramEngine {
     ~EngramEngine() { stop_worker(); }
 
     void gather_sync(int table_idx, const int64_t* row_ids, int count, uint8_t* out_w, uint8_t* out_s) {
+        wait_prefetch();
         if (table_idx >= 0 && table_idx < N_TABLES) {
             tables[table_idx].gather_rows(read_pool, row_ids, count, out_w, out_s);
         }
@@ -569,6 +589,7 @@ struct EngramEngine {
     // Returns true if 100% satisfied from RAM RowCache (0 SSD I/O); else launches async prefetch and returns false!
     bool gather_or_prefetch_async(int table_idx, const int64_t* row_ids, int count, uint8_t* out_w, uint8_t* out_s) {
         if (table_idx < 0 || table_idx >= N_TABLES || count <= 0) return true;
+        wait_prefetch();
         if (tables[table_idx].try_gather_cached(row_ids, count, out_w, out_s)) return true;
         prefetch_async(table_idx, row_ids, count, out_w, out_s);
         return false;
@@ -582,9 +603,55 @@ struct EngramEngine {
             bg_rows.assign(row_ids, row_ids + count);
             bg_out_w = out_w;
             bg_out_s = out_s;
+            bg_chain_table = -1;
+            bg_chain_rows.clear();
+            bg_chain_out_w = nullptr;
+            bg_chain_out_s = nullptr;
+            bg_primary_done = false;
             bg_busy = true;
         }
         bg_cv.notify_one();
+    }
+
+    // Chained async prefetch: runs primary (e.g. Table 1), wakes wait_primary() immediately,
+    // then immediately chains secondary (e.g. next chunk's Table 0) with zero idle gap!
+    // Returns true if primary was 100% RowCache hit (still kicks off secondary async if present!).
+    bool gather_or_prefetch_chained(int table_idx, const int64_t* row_ids, int count, uint8_t* out_w, uint8_t* out_s,
+                                    int chain_table, const int64_t* chain_rows, int chain_count, uint8_t* chain_w, uint8_t* chain_s) {
+        wait_prefetch();
+        bool has_chain = (chain_table >= 0 && chain_table < N_TABLES && chain_rows && chain_count > 0);
+        if (table_idx >= 0 && table_idx < N_TABLES && count > 0 &&
+            tables[table_idx].try_gather_cached(row_ids, count, out_w, out_s)) {
+            if (has_chain) prefetch_async(chain_table, chain_rows, chain_count, chain_w, chain_s);
+            return true;
+        }
+        {
+            std::lock_guard<std::mutex> lk(bg_mtx);
+            bg_table = table_idx;
+            bg_rows.assign(row_ids, row_ids + count);
+            bg_out_w = out_w;
+            bg_out_s = out_s;
+            if (has_chain) {
+                bg_chain_table = chain_table;
+                bg_chain_rows.assign(chain_rows, chain_rows + chain_count);
+                bg_chain_out_w = chain_w;
+                bg_chain_out_s = chain_s;
+            } else {
+                bg_chain_table = -1;
+                bg_chain_rows.clear();
+                bg_chain_out_w = nullptr;
+                bg_chain_out_s = nullptr;
+            }
+            bg_primary_done = false;
+            bg_busy = true;
+        }
+        bg_cv.notify_one();
+        return false;
+    }
+
+    void wait_primary() {
+        std::unique_lock<std::mutex> lk(bg_mtx);
+        bg_cv.wait(lk, [&]() { return bg_primary_done || !bg_busy; });
     }
 
     void wait_prefetch() {

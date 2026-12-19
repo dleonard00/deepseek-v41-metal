@@ -115,7 +115,11 @@ cmd_start() {
             --port "$PORT" \
             >"$LOGFILE" 2>&1 &
     else
-        nohup "$DIR/build/ds41-http" \
+        local launch_prefix=()
+        if command -v taskpolicy >/dev/null 2>&1; then
+            launch_prefix=(taskpolicy -a -t 0 -l 0)
+        fi
+        nohup "${launch_prefix[@]}" "$DIR/build/ds41-http" \
             --model-dir "$MODEL_DIR" \
             --metallib "$DIR/build/ds41.metallib" \
             --engram-bin "$DIR/build/engram_meta.bin" \

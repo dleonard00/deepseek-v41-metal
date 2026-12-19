@@ -97,6 +97,7 @@ struct GenRequest {
     int prev_keep = 0;
     int prev_tap_off = 0;
     int pld_cooldown = 0;
+    int pld_streak = 0;
     uint64_t rng_state = 0;
     double cal_num[5] = {2.0, 2.0, 2.0, 2.0, 2.0};
     double cal_den[5] = {2.0, 2.0, 2.0, 2.0, 2.0};
@@ -172,10 +173,12 @@ public:
     NativeScheduler(Engine& e, std::string mid, double rs)
         : eng(e), model_id(std::move(mid)), ready_s(rs) {
         // Initialize concave Zipfian/coupon-collector MoE verify latency table (ms)
+        // Recalibrated for R7 8 KiB Split-K BM=64 BN=32 dense kernels (-16ms in M=33..64!)
         t_ver_bt_ema[0] = 0.0;
         for (int b = 1; b <= 64; ++b) {
             double exp_e = 384.0 * (1.0 - std::pow(378.0 / 384.0, (double)b));
-            t_ver_bt_ema[b] = 15.5 + 0.80 * exp_e;
+            double dense_adj = (b > 32) ? 0.72 : 0.80;
+            t_ver_bt_ema[b] = 15.5 + dense_adj * exp_e;
         }
         worker = std::thread([this]() { run_loop(); });
     }
@@ -671,7 +674,7 @@ public:
                 }
 
                 int max_b = std::min(5, rem_budget - 1);
-                int32_t prop[8] = {};
+                int32_t prop[32] = {};
                 float conf[8] = {};
                 static bool no_pld = (std::getenv("DS41_NO_PLD") != nullptr);
                 bool used_pld = false;
@@ -679,8 +682,10 @@ public:
                 int R = 1;
 
                 if (!no_pld && req->temperature <= 0.0f && req->pld_cooldown == 0) {
-                    int32_t pld_toks[8] = {};
-                    int k_pld = try_prompt_lookup_r5(req->prompt_ids, req->gen_ids, max_b, pld_toks);
+                    static const int pld_ladder[4] = {5, 11, 15, 23};
+                    int pld_cap = std::min(pld_ladder[std::min(req->pld_streak, 3)], rem_budget - 1);
+                    int32_t pld_toks[32] = {};
+                    int k_pld = try_prompt_lookup_r5(req->prompt_ids, req->gen_ids, pld_cap, pld_toks);
                     if (k_pld >= 2) {
                         auto td0 = std::chrono::steady_clock::now();
                         // CRITICAL: keep dspark_kv 100% synced before forward_slot overwrites dspark_tap_buf!
@@ -697,6 +702,7 @@ public:
                     }
                 }
                 if (!used_pld) {
+                    req->pld_streak = 0;
                     if (req->pld_cooldown > 0) --req->pld_cooldown;
                     auto td0 = std::chrono::steady_clock::now();
                     eng.dspark_append_and_propose(req->slot, req->prev_tap_off, req->prev_keep,
@@ -706,7 +712,7 @@ public:
                     R = choose_bayes_r(*req, conf, max_b + 1);
                 }
                 float inv_t = (req->temperature > 0.0f) ? (1.0f / std::max(req->temperature, 1e-6f)) : 0.0f;
-                float inv_ts[8];
+                float inv_ts[32];
                 for (int i = 0; i < R; ++i) inv_ts[i] = inv_t;
 
                 auto tv0 = std::chrono::steady_clock::now();
@@ -719,17 +725,19 @@ public:
                     active.clear();
                     continue;
                 }
-                double dt_clamped = std::max(0.6 * t_ver_ema[R], std::min(1.4 * t_ver_ema[R], dt_ver));
-                t_ver_ema[R] = 0.75 * t_ver_ema[R] + 0.25 * dt_clamped;
-                if (R > 1) t_ver_ema[R] = std::min(t_ver_ema[R], 2.2 * t_ver_ema[1]);
-                for (int k = 2; k <= 6; ++k) {
-                    if (t_ver_ema[k] < t_ver_ema[k - 1] + 2.0) t_ver_ema[k] = t_ver_ema[k - 1] + 2.0;
-                    if (t_ver_ema[k] > t_ver_ema[k - 1] + 5.2) t_ver_ema[k] = t_ver_ema[k - 1] + 5.2;
+                if (R <= 6) {
+                    double dt_clamped = std::max(0.6 * t_ver_ema[R], std::min(1.4 * t_ver_ema[R], dt_ver));
+                    t_ver_ema[R] = 0.75 * t_ver_ema[R] + 0.25 * dt_clamped;
+                    if (R > 1) t_ver_ema[R] = std::min(t_ver_ema[R], 2.2 * t_ver_ema[1]);
+                    for (int k = 2; k <= 6; ++k) {
+                        if (t_ver_ema[k] < t_ver_ema[k - 1] + 2.0) t_ver_ema[k] = t_ver_ema[k - 1] + 2.0;
+                        if (t_ver_ema[k] > t_ver_ema[k - 1] + 5.2) t_ver_ema[k] = t_ver_ema[k - 1] + 5.2;
+                    }
                 }
                 static bool trace_c1 = (std::getenv("DS41_TRACE_C1") != nullptr);
 
-                int32_t emitted[8];
-                uint8_t acc_flags[8] = {};
+                int32_t emitted[32];
+                uint8_t acc_flags[32] = {};
                 int keep = 0;
                 for (int k = 0; k < R; ++k) {
                     int acc = 0;
@@ -743,12 +751,17 @@ public:
                     }
                 }
                 if (trace_c1) {
-                    fprintf(stderr, "[trace_c1] pos=%d R=%d keep=%d pld=%d drf=%.2fms ver=%.2fms\n",
-                            eng.slots[req->slot].pos, R, keep, used_pld ? 1 : 0, dt_drf, dt_ver);
+                    fprintf(stderr, "[trace_c1] pos=%d R=%d keep=%d pld=%d streak=%d drf=%.2fms ver=%.2fms\n",
+                            eng.slots[req->slot].pos, R, keep, used_pld ? 1 : 0, req->pld_streak, dt_drf, dt_ver);
                 }
                 if (R > 1) {
                     if (used_pld) {
-                        if (keep < 3) req->pld_cooldown = 8;
+                        if (keep == R) {
+                            req->pld_streak = std::min(req->pld_streak + 1, 3);
+                        } else {
+                            req->pld_streak = 0;
+                            if (keep < 3) req->pld_cooldown = 8;
+                        }
                     } else {
                         update_cal(*req, conf, acc_flags, std::min(keep, R - 1));
                     }
