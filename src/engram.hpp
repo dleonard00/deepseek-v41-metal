@@ -47,9 +47,9 @@ static inline bool pread_exact(int fd, void* buf, size_t n, off_t off) {
     return true;
 }
 
-// Persistent 16-thread P-core QoS parallel-for pool with LBA gap-coalesced pread (beamivalice/sushi PR #733 + PR #808)!
+// Persistent 24-thread P-core QoS parallel-for pool with LBA gap-coalesced pread (beamivalice/sushi PR #733 + PR #808)!
 struct EngramReadPool {
-    static constexpr int N_WORKERS = 16;
+    static constexpr int N_WORKERS = 24;
     struct Span {
         uint32_t first_idx;
         uint32_t last_idx;

@@ -98,6 +98,7 @@ struct FirstTouchParams {
     uint32_t num_tgs;
 };
 
+#ifndef DS41_NO_FIRST_TOUCH_KERNEL
 kernel void gpu_first_touch_pages(
     device uint64_t* slab          [[buffer(0)]],
     constant FirstTouchParams& p   [[buffer(1)]],
@@ -107,5 +108,6 @@ kernel void gpu_first_touch_pages(
     uint64_t idx = (uint64_t)tid * 2048ull; // 16 KiB / 8 B = 2048 u64
     if (idx < p.num_u64) slab[idx] = 0ull;
 }
+#endif
 
 #endif

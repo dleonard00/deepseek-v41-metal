@@ -31,8 +31,11 @@ build:
 build/kernels_ds41.air: metal/kernels_ds41.metal metal/common.metal | build
 	$(METAL) $(METALFLAGS) -c metal/kernels_ds41.metal -o $@
 
-build/ds41.metallib: build/kernels_ds41.air
-	$(METALLIB) $< -o $@
+build/kernels_r6.air: metal/kernels_r6.metal metal/common.metal | build
+	$(METAL) $(METALFLAGS) -c metal/kernels_r6.metal -o $@
+
+build/ds41.metallib: build/kernels_ds41.air build/kernels_r6.air
+	$(METALLIB) $^ -o $@
 
 build/metal_bridge.o: native/metal_bridge.mm native/metal_bridge.h | build
 	$(OBJCXX) $(OBJCXXFLAGS) -fPIC -c native/metal_bridge.mm -o $@

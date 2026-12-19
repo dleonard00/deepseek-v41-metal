@@ -155,11 +155,11 @@ public:
     std::list<PrefixEntry> prefix_lru;
     static constexpr size_t MAX_PREFIX_ENTRIES = (size_t)MAX_PREFIX_SLOTS;
 
-    // Recalibrated PR #1825 + M5 Ultra Wave R5 DSpark EMA timings (ms)
-    double t_ver_ema[7] = {0.0, 20.9, 26.0, 30.8, 35.4, 39.9, 44.3};
+    // Recalibrated M5 Ultra Wave R6 measured DSpark EMA timings (ms)
+    double t_ver_ema[7] = {0.0, 21.2, 26.2, 29.8, 33.4, 36.9, 40.6};
     double t_drf_ema = 2.6;
-    // Move 37 HETERO_BATCH concave per-B_tot (1..48) verification latency curve (ms)
-    double t_ver_bt_ema[49] = {};
+    // Move 37 HETERO_BATCH concave per-B_tot (1..64) verification latency curve (ms)
+    double t_ver_bt_ema[65] = {};
     double t_drf_batch_ema = 4.0;
 
     // Telemetry
@@ -173,7 +173,7 @@ public:
         : eng(e), model_id(std::move(mid)), ready_s(rs) {
         // Initialize concave Zipfian/coupon-collector MoE verify latency table (ms)
         t_ver_bt_ema[0] = 0.0;
-        for (int b = 1; b <= 48; ++b) {
+        for (int b = 1; b <= 64; ++b) {
             double exp_e = 384.0 * (1.0 - std::pow(378.0 / 384.0, (double)b));
             t_ver_bt_ema[b] = 15.5 + 0.80 * exp_e;
         }
@@ -579,10 +579,10 @@ public:
                         });
                     }
                     // TokGuard burst coalescing: ZERO wait penalty on c=1 (inflight_tok==0),
-                    // instant burst coalescing when concurrent c4/c8 requests are mid-tokenization!
+                    // instant burst coalescing when concurrent c4/c8/c16 requests are mid-tokenization!
                     if (!pending.empty() && inflight_tok.load(std::memory_order_acquire) > 0 &&
                         pending.size() < free_slots.size()) {
-                        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+                        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
                         pend_cv.wait_until(lk, deadline, [&]() {
                             return inflight_tok.load(std::memory_order_acquire) == 0 ||
                                    pending.size() >= free_slots.size() || stop_flag.load();
@@ -603,7 +603,7 @@ public:
                         auto [pidx, cl] = find_best_prefix(r->prompt_ids, enc_only);
                         int rem = (int)r->prompt_ids.size() - ((!enc_only && pidx >= 0) ? cl : 0);
                         if (!enc_only && (int)r->prompt_ids.size() <= 512 && rem >= 1 && rem <= 128 &&
-                            (short_sum + rem) <= 512 && !r->no_dspark) {
+                            (short_sum + rem) <= 1024 && !r->no_dspark) {
                             short_sum += rem;
                             short_reqs.push_back(std::move(r));
                         } else {
@@ -721,7 +721,11 @@ public:
                 }
                 double dt_clamped = std::max(0.6 * t_ver_ema[R], std::min(1.4 * t_ver_ema[R], dt_ver));
                 t_ver_ema[R] = 0.75 * t_ver_ema[R] + 0.25 * dt_clamped;
-                if (R > 1) t_ver_ema[R] = std::min(t_ver_ema[R], 2.3 * t_ver_ema[1]);
+                if (R > 1) t_ver_ema[R] = std::min(t_ver_ema[R], 2.2 * t_ver_ema[1]);
+                for (int k = 2; k <= 6; ++k) {
+                    if (t_ver_ema[k] < t_ver_ema[k - 1] + 2.0) t_ver_ema[k] = t_ver_ema[k - 1] + 2.0;
+                    if (t_ver_ema[k] > t_ver_ema[k - 1] + 5.2) t_ver_ema[k] = t_ver_ema[k - 1] + 5.2;
+                }
                 static bool trace_c1 = (std::getenv("DS41_TRACE_C1") != nullptr);
 
                 int32_t emitted[8];
@@ -777,7 +781,7 @@ public:
                     active.clear();
                 }
             } else {
-                // Batched Multi-Stream DSpark + Verify (c = 2..8, M_tot <= 32)!
+                // Batched Multi-Stream DSpark + Verify (c = 2..16, M_tot <= 64)!
                 int n_reqs = (int)active.size();
                 int32_t props_flat[MAX_SLOTS * 8] = {};
                 float   confs_flat[MAX_SLOTS * 8] = {};
@@ -787,9 +791,9 @@ public:
                 for (int idx = 0; idx < n_reqs; ++idx) {
                     auto& r = active[(size_t)idx];
                     int rem_budget = r->max_tokens - (int)r->gen_ids.size();
-                    if (rem_budget <= 1) {
+                    if (rem_budget <= 1 || r->no_dspark) {
                         props_flat[idx * 8 + 0] = r->gen_ids.back();
-                        if (r->prev_keep > 0) {
+                        if (!r->no_dspark && r->prev_keep > 0) {
                             eng.dspark_append_context(r->slot, r->prev_keep, r->prev_tap_off);
                             r->prev_keep = 0;
                         }
@@ -798,6 +802,8 @@ public:
                     }
                 }
 
+                // Dynamic DSpark draft width: B=5 up to c12, B=4 at c13..c16 (fits exact 64-row DSpark buffers!)
+                const int dspark_B = std::min(5, 64 / std::max(1, ns));
                 if (ns > 0) {
                     int s_slots[MAX_SLOTS], s_offs[MAX_SLOTS], s_keeps[MAX_SLOTS];
                     int32_t s_anchs[MAX_SLOTS];
@@ -811,7 +817,7 @@ public:
                         s_anchs[k] = r->gen_ids.back();
                     }
                     auto td0 = std::chrono::steady_clock::now();
-                    eng.dspark_append_and_propose_batch(ns, s_slots, s_offs, s_keeps, s_anchs, 5, true, s_props, s_confs);
+                    eng.dspark_append_and_propose_batch(ns, s_slots, s_offs, s_keeps, s_anchs, dspark_B, true, s_props, s_confs);
                     double dt_db = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
                     t_drf_batch_ema = 0.85 * t_drf_batch_ema + 0.15 * dt_db;
                     for (int k = 0; k < ns; ++k) {
@@ -820,9 +826,7 @@ public:
                     }
                 }
 
-                // Move 37 HETERO_BATCH: Per-Stream Marginal-Gain Global-Optimum Bayes Packing (B_tot <= 48)!
-                // Starts EVERY stream at lens[idx]=1, sorts all marginal candidates (cum_ps[idx][j], idx) descending,
-                // and picks exact global argmax of E[emit] / (t_drf_batch_ema + t_ver_bt_ema[B_tot])!
+                // Move 37 HETERO_BATCH: Per-Stream Marginal-Gain Global-Optimum Bayes Packing (B_tot <= 64, c2..c16!)
                 int lens[MAX_SLOTS], max_rs[MAX_SLOTS];
                 double cum_ps[MAX_SLOTS][6];
                 struct MargCand { double gain; int idx; };
@@ -830,6 +834,7 @@ public:
                 int n_cands = 0;
                 int m_base = 0;
                 double e_base = 0.0;
+                const int max_r_cap = dspark_B + 1;
                 for (int idx = 0; idx < n_reqs; ++idx) {
                     auto& r = active[(size_t)idx];
                     int rem_budget = r->max_tokens - (int)r->gen_ids.size();
@@ -837,10 +842,10 @@ public:
                     m_base += 1;
                     e_base += 1.0;
                     cum_ps[idx][0] = 1.0;
-                    if (rem_budget <= 1) {
+                    if (rem_budget <= 1 || r->no_dspark) {
                         max_rs[idx] = 1;
                     } else {
-                        int mr = std::min(6, rem_budget);
+                        int mr = std::min(max_r_cap, rem_budget);
                         max_rs[idx] = mr;
                         double prod = 1.0;
                         for (int j = 0; j < mr - 1; ++j) {
@@ -855,7 +860,7 @@ public:
                 std::stable_sort(cands, cands + n_cands, [](const MargCand& a, const MargCand& b) {
                     return a.gain > b.gain;
                 });
-                int max_add = std::min(n_cands, 48 - m_base);
+                int max_add = std::min(n_cands, 64 - m_base);
                 double best_rate = e_base / (t_drf_batch_ema + t_ver_bt_ema[m_base]);
                 int best_k = 0;
                 double e_acc = e_base;
@@ -872,7 +877,7 @@ public:
 
                 int slot_ids[MAX_SLOTS];
                 const int32_t* tok_ptrs[MAX_SLOTS];
-                float inv_ts[48];
+                float inv_ts[64];
                 int mt = 0;
                 for (int idx = 0; idx < n_reqs; ++idx) {
                     auto& r = active[(size_t)idx];
@@ -893,18 +898,18 @@ public:
                     active.clear();
                     continue;
                 }
-                if (m_tot >= 2 && m_tot <= 48 && dt_vb < 400.0) {
+                if (m_tot >= 2 && m_tot <= 64 && dt_vb < 400.0) {
                     double clamped = std::max(0.65 * t_ver_bt_ema[m_tot], std::min(1.45 * t_ver_bt_ema[m_tot], dt_vb));
                     t_ver_bt_ema[m_tot] = 0.80 * t_ver_bt_ema[m_tot] + 0.20 * clamped;
                     if (m_tot > 2) {
                         double scale = clamped / std::max(1.0, t_ver_bt_ema[m_tot]);
                         t_ver_bt_ema[m_tot - 1] = 0.94 * t_ver_bt_ema[m_tot - 1] + 0.06 * (t_ver_bt_ema[m_tot - 1] * scale);
                     }
-                    if (m_tot < 48) {
+                    if (m_tot < 64) {
                         double scale = clamped / std::max(1.0, t_ver_bt_ema[m_tot]);
                         t_ver_bt_ema[m_tot + 1] = 0.94 * t_ver_bt_ema[m_tot + 1] + 0.06 * (t_ver_bt_ema[m_tot + 1] * scale);
                     }
-                    for (int b = 2; b <= 48; ++b) {
+                    for (int b = 2; b <= 64; ++b) {
                         if (t_ver_bt_ema[b] < t_ver_bt_ema[b - 1] + 0.5) t_ver_bt_ema[b] = t_ver_bt_ema[b - 1] + 0.5;
                     }
                 }

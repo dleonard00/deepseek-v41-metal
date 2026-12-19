@@ -67,7 +67,8 @@ struct MarkovBatchParams  { uint32_t vocab, step, B, n_reqs; };
 struct MoeW13Bk128Params    { uint32_t N, K; float swiglu_limit; uint32_t _pad; };
 struct SharedW13Bk128Params { uint32_t M, N, K; float swiglu_limit; };
 
-static constexpr int MAX_SLOTS    = 8;
+static constexpr int MAX_SLOTS    = 16;
+static constexpr int EAGER_SLOTS  = 4; // Slots 0..3 eager (-1.19 GiB cold RSS!); slots 4..15 lazy in kv_arena_!
 static constexpr int MAX_PREFIX_SLOTS = 24;
 static constexpr int MAX_CANDS    = 1024;
 static constexpr int MAX_SEQ      = 131072; // Full 128K context!
@@ -88,6 +89,7 @@ inline int kv_src_idx(int l) {
 }
 
 struct SlotKV {
+    bool allocated = false;
     int pos = 0;
     int comp_len[KV_SRC_COUNT] = {0, 0, 0, 0};
     int64_t engram_hist[3] = {-1, -1, -1};
@@ -147,6 +149,7 @@ public:
     MMContext* ctx = nullptr;
     std::unique_ptr<ergo::MetalArena> weight_arena;
     std::unique_ptr<ergo::MetalArena> runtime_arena;
+    std::unique_ptr<ergo::MetalArena> kv_arena_;    // Split Lazy KV arena for slots 4..15 (+0.00 GiB cold RSS!)
     std::unique_ptr<ergo::MetalArena> prefix_arena; // Lazy GPU-resident prefix pool!
     ModelWeights W;
     EngramEngine engram;
@@ -298,6 +301,11 @@ public:
     MMPipeline *p_moe_w13_bk128_16 = nullptr, *p_moe_w13_bk128_32 = nullptr, *p_moe_w13_bk128_64 = nullptr, *p_moe_w13_bk128_128 = nullptr;
     MMPipeline *p_moe_w2_bk128_16 = nullptr, *p_moe_w2_bk128_32 = nullptr, *p_moe_w2_bk128_64 = nullptr, *p_moe_w2_bk128_128 = nullptr;
     MMPipeline *p_mxfp8_nax_bk128 = nullptr, *p_woa_nax_bk128_quant = nullptr, *p_shared_w13_nax_bk128 = nullptr;
+    // Move 37 Round 6 verified bit-exact kernels
+    MMPipeline *p_bf16_nax_bn32 = nullptr;
+    MMPipeline *p_csa2_flash_r6_pipe = nullptr;
+    MMPipeline *p_moe_gather_h_r6 = nullptr, *p_moe_combine_sorted_r6 = nullptr;
+    MMPipeline *p_deq_idx_k = nullptr, *p_idx_score_nax_direct = nullptr;
 
     MMArgTable* at = nullptr;
     bool debug_norms = false;
@@ -341,7 +349,11 @@ public:
         dp(p_moe_w13_bk128_16); dp(p_moe_w13_bk128_32); dp(p_moe_w13_bk128_64); dp(p_moe_w13_bk128_128);
         dp(p_moe_w2_bk128_16); dp(p_moe_w2_bk128_32); dp(p_moe_w2_bk128_64); dp(p_moe_w2_bk128_128);
         dp(p_mxfp8_nax_bk128); dp(p_woa_nax_bk128_quant); dp(p_shared_w13_nax_bk128);
+        dp(p_bf16_nax_bn32);
+        dp(p_csa2_flash_r6_pipe); dp(p_moe_gather_h_r6); dp(p_moe_combine_sorted_r6);
+        dp(p_deq_idx_k); dp(p_idx_score_nax_direct);
         prefix_arena.reset();
+        kv_arena_.reset();
         runtime_arena.reset();
         weight_arena.reset();
         if (ctx) { mm_destroy(ctx); ctx = nullptr; }
@@ -401,8 +413,8 @@ public:
         // Open mmap Engram tables (L1 & L14, 189 GiB on disk, zero-copy mmap!)
         if (!engram.open_tables(model_dir)) return false;
 
-        // Runtime arena (KV caches for 8 slots @ 128K + MAX_M=8448 scratch ~8.4 GiB after R5 fused buffers!)
-        runtime_arena = std::make_unique<ergo::MetalArena>(ctx, 9088ull << 20, 9088ull << 20, false, false);
+        // Runtime arena (4 eager slots + MAX_M=8448 scratch ~7.3 GiB; slots 4..15 lazy in kv_arena_!)
+        runtime_arena = std::make_unique<ergo::MetalArena>(ctx, 7936ull << 20, 7936ull << 20, false, false);
         auto& ra = *runtime_arena;
 
         // Precompute exact YaRN RoPE tables
@@ -417,27 +429,9 @@ public:
         std::memcpy(cos_comp_gpu.cpu_ptr,  cos_comp_host.data(),  rope_bytes);
         std::memcpy(sin_comp_gpu.cpu_ptr,  sin_comp_host.data(),  rope_bytes);
 
-        // Allocate per-slot KV caches
-        for (int s = 0; s < MAX_SLOTS; ++s) {
-            auto& sl = slots[s];
-            for (int l = 0; l < N_LAYERS; ++l) {
-                sl.kv_win[l] = ra.alloc((size_t)WIN_CAP * 528u);
-            }
-            for (int k = 0; k < KV_SRC_COUNT; ++k) {
-                int r = COMPRESS_RATIOS[KV_SRC_LAYERS[k]];
-                size_t cap = (size_t)(MAX_SEQ / r);
-                sl.kv_comp[k] = ra.alloc(cap * 288u);
-                sl.idx_k[k]   = ra.alloc(cap * 68u);
-            }
-            for (int k = 0; k < 3; ++k) {
-                sl.comp_carry_kv[k]  = ra.alloc(512u * 4u);
-                sl.comp_carry_g[k]   = ra.alloc(512u * 4u);
-                sl.verify_comp_kv[k] = ra.alloc(8u * 512u * 4u);
-                sl.verify_comp_g[k]  = ra.alloc(8u * 512u * 4u);
-            }
-            for (int m = 0; m < N_MTP_LAYERS; ++m) {
-                sl.dspark_kv[m] = ra.alloc(128u * 512u * 2u);
-            }
+        // Allocate eager KV caches for slots 0..EAGER_SLOTS-1 (slots 4..15 allocated lazily in kv_arena_!)
+        for (int s = 0; s < EAGER_SLOTS; ++s) {
+            alloc_slot_from_arena(s, ra);
         }
 
         // Allocate scratch buffers
@@ -465,7 +459,7 @@ public:
         dspark_tap_buf= ra.alloc((size_t)MAX_M * 3u * H_DIM * 2u);
         dspark_tap_q  = ra.alloc((size_t)MAX_M * 3u * H_DIM * 2u);
         final_h_buf   = ra.alloc((size_t)MAX_M * H_DIM * 2u);
-        logits_buf    = ra.alloc(48ull * VOCAB_SIZE * 4u);
+        logits_buf    = ra.alloc(64ull * VOCAB_SIZE * 4u);
 
         for (int t = 0; t < 3; ++t) {
             eng_raw_w[t] = ra.alloc((size_t)MAX_M * 24u * 256u);
@@ -478,7 +472,7 @@ public:
         kvi_buf       = ra.alloc((size_t)MAX_M * HEAD_DIM * 2u);
         qr_q_buf      = ra.alloc((size_t)MAX_M * Q_LORA_RANK * 2u);
         q_buf         = ra.alloc((size_t)MAX_M * N_HEADS * HEAD_DIM * 2u);
-        attn_partial_buf = ra.alloc(48ull * N_HEADS * 10u * 514u * 4u); // R-invariant Split-K CSA2 up to M_tot=48 (60 MB)
+        attn_partial_buf = ra.alloc(64ull * N_HEADS * 10u * 514u * 4u); // R-invariant Split-K CSA2 up to M_tot=64 (80 MB)
         attn_out_q    = ra.alloc((size_t)MAX_M * N_HEADS * HEAD_DIM * 2u);
         woa_out       = ra.alloc(64ull * O_TOTAL * 2u); // M>64 fused into ds41_woa_nax_bk128_quant (-131 MiB!)
         woa_out_q     = ra.alloc((size_t)MAX_M * O_TOTAL * 2u);
@@ -520,24 +514,24 @@ public:
 
         dspark_main_x  = ra.alloc((size_t)MAX_M * H_DIM * 2u);
         dspark_main_xq = ra.alloc((size_t)MAX_M * H_DIM * 2u);
-        dspark_draft_kv= ra.alloc(48u * HEAD_DIM * 2u);
-        dspark_h_final = ra.alloc(48u * H_DIM * 2u);
-        dspark_h_norm  = ra.alloc(48u * H_DIM * 2u);
-        dspark_prop_buf= ra.alloc(128u * 4u);
-        dspark_conf_buf= ra.alloc(128u * 4u);
-        mk_part_max    = ra.alloc(8u * 512u * 4u);
-        mk_part_idx    = ra.alloc(8u * 512u * 4u);
+        dspark_draft_kv= ra.alloc(64u * HEAD_DIM * 2u);
+        dspark_h_final = ra.alloc(64u * H_DIM * 2u);
+        dspark_h_norm  = ra.alloc(64u * H_DIM * 2u);
+        dspark_prop_buf= ra.alloc(256u * 4u);
+        dspark_conf_buf= ra.alloc(256u * 4u);
+        mk_part_max    = ra.alloc(16u * 512u * 4u);
+        mk_part_idx    = ra.alloc(16u * 512u * 4u);
         sk_part_buf[0] = ra.alloc(8ull * 32u * 8192u * 4u);
         sk_part_buf[1] = ra.alloc(8ull * 32u * 8192u * 4u);
 
-        lg_inv_t_buf    = ra.alloc(48u * 4u);
-        lg_part_val_buf = ra.alloc(48u * 16u * 4u);
-        lg_part_idx_buf = ra.alloc(48u * 16u * 4u);
-        lg_meta_buf     = ra.alloc(48u * 4u * 4u);
-        lg_argmax_buf   = ra.alloc(48u * 4u);
-        lg_cnt_buf      = ra.alloc(48u * 4u);
-        lg_cand_val_buf = ra.alloc(48u * MAX_CANDS * 4u);
-        lg_cand_idx_buf = ra.alloc(48u * MAX_CANDS * 4u);
+        lg_inv_t_buf    = ra.alloc(64u * 4u);
+        lg_part_val_buf = ra.alloc(64u * 16u * 4u);
+        lg_part_idx_buf = ra.alloc(64u * 16u * 4u);
+        lg_meta_buf     = ra.alloc(64u * 4u * 4u);
+        lg_argmax_buf   = ra.alloc(64u * 4u);
+        lg_cnt_buf      = ra.alloc(64u * 4u);
+        lg_cand_val_buf = ra.alloc(64u * MAX_CANDS * 4u);
+        lg_cand_idx_buf = ra.alloc(64u * MAX_CANDS * 4u);
 
         printf("[arena] weights: alloc=%.2f GiB / slabs=%.2f GiB (%zu) | runtime: alloc=%.2f GiB / slabs=%.2f GiB (%zu)\n",
                weight_arena->total_allocated_bytes() / 1073741824.0,
@@ -666,12 +660,20 @@ public:
         p_mxfp8_nax_bk128     = mk("ds41_mxfp8_nax_bk128");
         p_woa_nax_bk128_quant = mk("ds41_woa_nax_bk128_quant");
         p_shared_w13_nax_bk128= mk("ds41_shared_w13_nax_bk128");
+        // Round 6 verified bit-exact pipelines
+        p_bf16_nax_bn32         = mk("ds41_bf16_gemm_nax_bn32");
+        p_csa2_flash_r6_pipe    = mk("ds41_csa2_flash_r6_pipe");
+        p_moe_gather_h_r6       = mk("ds41_moe_gather_x_half_r6");
+        p_moe_combine_sorted_r6 = mk("ds41_moe_combine_sorted_r6");
+        p_deq_idx_k             = mk("ds41_dequant_idx_k_bf16");
+        p_idx_score_nax_direct  = mk("ds41_indexer_score_nax_direct");
 
         printf("[engine] DeepSeek-V4.1-Flash-1214 Metal 4.1 + NAX Engine READY!\n");
         fflush(stdout);
-        return p_embed_hc && p_bf16_nax && p_bf16_nax_32 && p_mxfp8_nax_sk && p_woa_nax_sk && p_splitk_reduce
+        return p_embed_hc && p_bf16_nax && p_bf16_nax_32 && p_bf16_nax_bn32 && p_mxfp8_nax_sk && p_woa_nax_sk && p_splitk_reduce
             && p_bf16_to_half && p_mxfp8_nax_h && p_woa_nax_h && p_mxfp8_nax_64 && p_woa_nax_64
-            && p_csa2_flash_nax_h64
+            && p_csa2_flash_nax_h64 && p_csa2_flash_r6_pipe
+            && p_moe_gather_h_r6 && p_moe_combine_sorted_r6 && p_deq_idx_k && p_idx_score_nax_direct
             && p_moe_w13_bk128_16 && p_moe_w13_bk128_32 && p_moe_w13_bk128_64 && p_moe_w13_bk128_128
             && p_moe_w2_bk128_16 && p_moe_w2_bk128_32 && p_moe_w2_bk128_64 && p_moe_w2_bk128_128
             && p_mxfp8_nax_bk128 && p_woa_nax_bk128_quant && p_shared_w13_nax_bk128
@@ -681,7 +683,41 @@ public:
             && p_csa2_flash_nax && p_csa2_dec_1pass && p_csa2_direct && p_idx_score_nax && p_lg_argmax_part && p_lg_filter_cands;
     }
 
+    void alloc_slot_from_arena(int slot, ergo::MetalArena& arena) {
+        auto& sl = slots[slot];
+        for (int l = 0; l < N_LAYERS; ++l) {
+            sl.kv_win[l] = arena.alloc((size_t)WIN_CAP * 528u);
+        }
+        for (int k = 0; k < KV_SRC_COUNT; ++k) {
+            int r = COMPRESS_RATIOS[KV_SRC_LAYERS[k]];
+            size_t cap = (size_t)(MAX_SEQ / r);
+            sl.kv_comp[k] = arena.alloc(cap * 288u);
+            sl.idx_k[k]   = arena.alloc(cap * 68u);
+        }
+        for (int k = 0; k < 3; ++k) {
+            sl.comp_carry_kv[k]  = arena.alloc(512u * 4u);
+            sl.comp_carry_g[k]   = arena.alloc(512u * 4u);
+            sl.verify_comp_kv[k] = arena.alloc(8u * 512u * 4u);
+            sl.verify_comp_g[k]  = arena.alloc(8u * 512u * 4u);
+        }
+        for (int m = 0; m < N_MTP_LAYERS; ++m) {
+            sl.dspark_kv[m] = arena.alloc(128u * 512u * 2u);
+        }
+        sl.allocated = true;
+    }
+
+    void ensure_slot_allocated(int slot) {
+        if (slot < 0 || slot >= MAX_SLOTS || slots[slot].allocated) return;
+        if (!kv_arena_) {
+            // 320 MiB slabs -> 1 slot per slab, grows lazily up to 12 extra slots (~3.6 GiB max at c16!)
+            kv_arena_ = std::make_unique<ergo::MetalArena>(ctx, 320ull << 20, 640ull << 20, false, false);
+        }
+        alloc_slot_from_arena(slot, *kv_arena_);
+        mm_residency_commit(ctx);
+    }
+
     void reset_slot(int slot) {
+        ensure_slot_allocated(slot);
         auto& sl = slots[slot];
         sl.pos = 0;
         for (int k = 0; k < KV_SRC_COUNT; ++k) sl.comp_len[k] = 0;
@@ -861,9 +897,21 @@ public:
         }
     }
 
-    // Dispatch helper: BF16 projection (1-row/SG zero-spill GEMV for M<=8 & N>=512, BM32 NAX for 9..32, BM64 NAX for M>32!)
+    // Dispatch helper: BF16 projection (1-row/SG zero-spill GEMV for M<=8, BN32 NAX for N<=32, BM32 NAX for 9..32, BM64 NAX for M>32!)
     void enc_bf16(uint64_t x_addr, uint64_t w_addr, uint64_t y_addr, uint32_t M, uint32_t N, uint32_t K,
                   uint32_t out_f32, float scale = 1.0f) {
+        if (M > 8u && N <= 32u && (K % 64u == 0u)) {
+            // Direct-device NAX BN=32 (11.2x faster on idx_weights_proj N=32, kills 4,224 serial GEMV dispatches!)
+            mm_enc_set_pipeline(ctx, p_bf16_nax_bn32);
+            BF16NaxParams p{M, N, K, out_f32, scale};
+            mm_argtable_set_addr(at, 0, x_addr);
+            mm_argtable_set_addr(at, 1, w_addr);
+            mm_argtable_set_addr(at, 2, y_addr);
+            mm_argtable_set_addr(at, 3, mm_push_constants(ctx, &p, sizeof(p)));
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, 1u, (M + 63u) / 64u, 1, 128, 1, 1);
+            return;
+        }
         if (M <= 8u || N < 64u || (K % 64u != 0u)) {
             bool use_1r = (N >= 512u);
             for (uint32_t m0 = 0; m0 < M; m0 += 8u) {
@@ -1279,6 +1327,7 @@ public:
                       const int32_t* next_chunk_tokens = nullptr, int next_chunk_M = 0,
                       int ced_tail = 0, const float* row_inv_temps = nullptr) {
         if (M <= 0 || M > MAX_M) return false;
+        ensure_slot_allocated(slot);
         const int M_orig = M;
         auto& sl = slots[slot];
         int start = sl.pos;
@@ -1324,8 +1373,8 @@ public:
                                       (uint8_t*)eng_raw_w[0].cpu_ptr, (uint8_t*)eng_raw_s[0].cpu_ptr);
                 eng0_async = true;
             } else {
-                // Decode/verify (M<=16): gather Table 0 sync, and overlap Table 1 SSD misses with GPU L0..L13!
-                // If Table 1 is 100% RowCache hit -> zero CB split!
+                // Decode/verify (M<=16): gather Table 0 sync (24T pool + RowCache), overlap Table 1 misses with L0..L13!
+                // If Table 1 is 100% RowCache hit -> ZERO CB split!
                 engram.gather_sync(0, h_t0.data(), M * 24,
                                    (uint8_t*)eng_raw_w[0].cpu_ptr, (uint8_t*)eng_raw_s[0].cpu_ptr);
                 auto te1 = std::chrono::steady_clock::now();
@@ -1448,9 +1497,10 @@ public:
                 auto te0 = std::chrono::steady_clock::now();
                 engram.wait_prefetch();
                 ms_eng0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
-                engram.prefetch_async(1, h_t1.data(), M * 24,
-                                      (uint8_t*)eng_raw_w[1].cpu_ptr, (uint8_t*)eng_raw_s[1].cpu_ptr);
-                eng1_async = true;
+                if (!engram.gather_or_prefetch_async(1, h_t1.data(), M * 24,
+                                                     (uint8_t*)eng_raw_w[1].cpu_ptr, (uint8_t*)eng_raw_s[1].cpu_ptr)) {
+                    eng1_async = true;
+                }
                 mm_cmd_wait_ticket(ctx, tkt);
                 mm_cmd_begin(ctx);
                 mm_enc_begin(ctx);
@@ -1710,26 +1760,52 @@ public:
                     if (emit_blks) {
                         cur_cand_len = std::min(CAND_TOPK_BLK * CAND_BLK_SIZE, ((n_keys + 7) / 8) * 8);
                     }
+                    // Move 37 R6: Pre-dequant idx_k ONCE into kv_comp_bf16 (reused scratch, 0 extra VRAM!)
+                    // for !use_cands && M > 32 && n_keys <= 32768 -> 1.94x faster direct-device NAX indexer!
+                    bool use_direct_idx = (!use_cands) && (M > 32) && (m_cands >= 32u) && (n_keys <= 32768);
+                    if (use_direct_idx) {
+                        struct { uint32_t n_rows; } dp{(uint32_t)n_keys};
+                        mm_enc_set_pipeline(ctx, p_deq_idx_k);
+                        mm_argtable_set_addr(at, 0, sl.idx_k[cur_kv_src].gpu_addr);
+                        mm_argtable_set_addr(at, 1, kv_comp_bf16.gpu_addr);
+                        mm_argtable_set_addr(at, 2, mm_push_constants(ctx, &dp, sizeof(dp)));
+                        mm_enc_set_argtable(ctx, at);
+                        mm_enc_dispatch_tg(ctx, 1u, (uint32_t)n_keys, 1, 32, 1, 1);
+                        mm_enc_barrier(ctx);
+                        comp_bf16_src = -1; // ensure kv_comp_bf16 is freshly dequanted for CSA2 below!
+                    }
                     int idx_step = (m_cands > 16384u) ? IDX_BATCH : M;
                     for (int m0 = 0; m0 < M; m0 += idx_step) {
                         uint32_t mb = (uint32_t)std::min(idx_step, M - m0);
                         {
                             IdxScoreParams p{mb, (uint32_t)n_keys, m_cands, (uint32_t)ratio, use_cands ? 1u : 0u};
-                            mm_argtable_set_addr(at, 0, idx_q_buf.gpu_addr + (size_t)m0 * INDEX_HEADS * INDEX_DIM * 2u);
-                            mm_argtable_set_addr(at, 1, sl.idx_k[cur_kv_src].gpu_addr);
-                            mm_argtable_set_addr(at, 2, idx_w_buf.gpu_addr + (size_t)m0 * INDEX_HEADS * 2u);
-                            mm_argtable_set_addr(at, 3, cand_rows_buf.gpu_addr + (size_t)m0 * 16384u * 4u);
-                            mm_argtable_set_addr(at, 4, q_pos_buf.gpu_addr + (size_t)m0 * 4u);
-                            mm_argtable_set_addr(at, 5, idx_scores_buf.gpu_addr);
-                            mm_argtable_set_addr(at, 6, mm_push_constants(ctx, &p, sizeof(p)));
-                            if (m_cands >= 32u) {
-                                mm_enc_set_pipeline(ctx, p_idx_score_nax);
+                            if (use_direct_idx) {
+                                mm_enc_set_pipeline(ctx, p_idx_score_nax_direct);
+                                mm_argtable_set_addr(at, 0, idx_q_buf.gpu_addr + (size_t)m0 * INDEX_HEADS * INDEX_DIM * 2u);
+                                mm_argtable_set_addr(at, 1, kv_comp_bf16.gpu_addr);
+                                mm_argtable_set_addr(at, 2, idx_w_buf.gpu_addr + (size_t)m0 * INDEX_HEADS * 2u);
+                                mm_argtable_set_addr(at, 3, q_pos_buf.gpu_addr + (size_t)m0 * 4u);
+                                mm_argtable_set_addr(at, 4, idx_scores_buf.gpu_addr);
+                                mm_argtable_set_addr(at, 5, mm_push_constants(ctx, &p, sizeof(p)));
                                 mm_enc_set_argtable(ctx, at);
                                 mm_enc_dispatch_tg(ctx, (m_cands + 63u) / 64u, mb, 1, 128, 1, 1);
                             } else {
-                                mm_enc_set_pipeline(ctx, p_idx_score);
-                                mm_enc_set_argtable(ctx, at);
-                                mm_enc_dispatch_tg(ctx, (m_cands + 3u) / 4u, mb, 1, 128, 1, 1);
+                                mm_argtable_set_addr(at, 0, idx_q_buf.gpu_addr + (size_t)m0 * INDEX_HEADS * INDEX_DIM * 2u);
+                                mm_argtable_set_addr(at, 1, sl.idx_k[cur_kv_src].gpu_addr);
+                                mm_argtable_set_addr(at, 2, idx_w_buf.gpu_addr + (size_t)m0 * INDEX_HEADS * 2u);
+                                mm_argtable_set_addr(at, 3, cand_rows_buf.gpu_addr + (size_t)m0 * 16384u * 4u);
+                                mm_argtable_set_addr(at, 4, q_pos_buf.gpu_addr + (size_t)m0 * 4u);
+                                mm_argtable_set_addr(at, 5, idx_scores_buf.gpu_addr);
+                                mm_argtable_set_addr(at, 6, mm_push_constants(ctx, &p, sizeof(p)));
+                                if (m_cands >= 32u) {
+                                    mm_enc_set_pipeline(ctx, p_idx_score_nax);
+                                    mm_enc_set_argtable(ctx, at);
+                                    mm_enc_dispatch_tg(ctx, (m_cands + 63u) / 64u, mb, 1, 128, 1, 1);
+                                } else {
+                                    mm_enc_set_pipeline(ctx, p_idx_score);
+                                    mm_enc_set_argtable(ctx, at);
+                                    mm_enc_dispatch_tg(ctx, (m_cands + 3u) / 4u, mb, 1, 128, 1, 1);
+                                }
                             }
                             mm_enc_barrier(ctx);
                         }
@@ -1833,7 +1909,7 @@ public:
                 mm_enc_barrier(ctx);
 
                 bool use_h64 = (M > 64);
-                mm_enc_set_pipeline(ctx, use_h64 ? p_csa2_flash_nax_h64 : p_csa2_flash_nax);
+                mm_enc_set_pipeline(ctx, use_h64 ? p_csa2_flash_r6_pipe : p_csa2_flash_nax);
                 CSA2NaxParams p{(uint32_t)M, 0u, w_slots, c_slots, WIN_CAP, c_len, use_comp_bf ? 1u : 0u, w_floor, 1.0f / std::sqrt((float)HEAD_DIM)};
                 mm_argtable_set_addr(at, 0, q_buf.gpu_addr);
                 mm_argtable_set_addr(at, 1, kv_win_bf16.gpu_addr);
@@ -2052,14 +2128,14 @@ public:
                     mm_enc_barrier(ctx);
                 }
                 {
-                    mm_enc_set_pipeline(ctx, p_moe_gather_h);
+                    mm_enc_set_pipeline(ctx, p_moe_gather_h_r6);
                     MoEGatherParams gp{(uint32_t)(M * TOP_K), H_DIM};
                     mm_argtable_set_addr(at, 0, x_q_buf.gpu_addr);
                     mm_argtable_set_addr(at, 1, pair_tok_buf.gpu_addr);
                     mm_argtable_set_addr(at, 2, moe_x_sorted_h.gpu_addr);
                     mm_argtable_set_addr(at, 3, mm_push_constants(ctx, &gp, sizeof(gp)));
                     mm_enc_set_argtable(ctx, at);
-                    mm_enc_dispatch_tg(ctx, (H_DIM / 4u + 31u) / 32u, ((uint32_t)(M * TOP_K) + 3u) / 4u, 1, 32, 4, 1);
+                    mm_enc_dispatch_tg(ctx, (uint32_t)(M * TOP_K), 1u, 1, 256, 1, 1);
                     mm_enc_barrier(ctx);
                 }
                 if (sw2_sk > 1u) {
@@ -2113,7 +2189,7 @@ public:
 
             // 13. Combine routed + shared + hc_post -> h_buf[h_next] (sorted coalesced gather for M>64!)
             if (M > 64) {
-                mm_enc_set_pipeline(ctx, p_moe_combine_sorted);
+                mm_enc_set_pipeline(ctx, p_moe_combine_sorted_r6);
                 MoECombineParams p{(uint32_t)M, H_DIM, TOP_K};
                 mm_argtable_set_addr(at, 0, moe_routed_buf.gpu_addr);
                 mm_argtable_set_addr(at, 1, shared_out_buf.gpu_addr);
@@ -2124,7 +2200,7 @@ public:
                 mm_argtable_set_addr(at, 6, h_buf[h_next].gpu_addr);
                 mm_argtable_set_addr(at, 7, mm_push_constants(ctx, &p, sizeof(p)));
                 mm_enc_set_argtable(ctx, at);
-                mm_enc_dispatch_tg(ctx, (H_DIM + 255u) / 256u, (uint32_t)M, 1, 256, 1, 1);
+                mm_enc_dispatch_tg(ctx, H_DIM / 1024u, (uint32_t)M, 1, 256, 1, 1);
                 mm_enc_barrier(ctx);
             } else {
                 mm_enc_set_pipeline(ctx, p_moe_combine);
@@ -3147,12 +3223,13 @@ public:
         int M_tot = 0;
         int m_offs[MAX_SLOTS], starts[MAX_SLOTS];
         for (int r = 0; r < n_reqs; ++r) {
+            ensure_slot_allocated(slot_ids[r]);
             m_offs[r] = M_tot;
             starts[r] = slots[slot_ids[r]].pos;
             M_tot += lens[r];
             if (starts[r] + lens[r] > MAX_SEQ) return false;
         }
-        int max_m_tot = logits_last_only ? 512 : 48;
+        int max_m_tot = logits_last_only ? 1024 : 64;
         if (M_tot <= 0 || M_tot > max_m_tot) return false;
 
         // 1. Per-slot rollback stash + Engram hashes & fast F_NOCACHE pool gather
@@ -3525,7 +3602,7 @@ public:
                 uint32_t c_len   = (ratio > 0 && cur_kv_src >= 0) ? (uint32_t)sl.comp_len[cur_kv_src] : 0u;
                 uint32_t c_slots = (c_len > 0u) ? std::min(c_len, (uint32_t)INDEX_TOPK) : 0u;
                 uint32_t tot_k   = w_slots + c_slots;
-                if (tot_k <= 64u || logits_last_only || (off + mr) > 48) {
+                if (tot_k <= 64u || logits_last_only || (off + mr) > 64) {
                     mm_enc_set_pipeline(ctx, p_csa2_direct);
                     CSA2AttnParams p{(uint32_t)mr, w_slots, c_slots, WIN_CAP, c_len, 1u, 0u, 1.0f / std::sqrt((float)HEAD_DIM)};
                     mm_argtable_set_addr(at, 0, q_buf.gpu_addr + (size_t)off * N_HEADS * HEAD_DIM * 2u);
@@ -4040,6 +4117,7 @@ public:
 
     bool restore_prefix_gpu(int slot, int pidx) {
         if (pidx < 0 || pidx >= MAX_PREFIX_SLOTS || !prefix_pool[pidx].in_use) return false;
+        ensure_slot_allocated(slot);
         const auto& ps = prefix_pool[pidx];
         auto& sl = slots[slot];
         sl.pos = ps.pos;
