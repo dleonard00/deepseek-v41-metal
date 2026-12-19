@@ -1,7 +1,7 @@
 // Native C++20 Bare-Metal Metal 4.1 + NAX HTTP/SSE Server for DeepSeek-V4.1-Flash-1214 (M5 Ultra).
 // Zero Python in the hot loop; direct POSIX sockets + TCP_NODELAY; O(1) UTF-8 streaming detokenizer;
 // 0-ULP bit-exact 128K tail-edit multi-checkpoint prefix cache; 8-slot batched DSpark (M_tot <= 32);
-// 100% OpenAI /v1/chat/completions + Anthropic /v1/messages (NS & SSE) + /v1/models + /health parity.
+// 100% OpenAI /v1/chat/completions + /v1/completions + Anthropic /v1/messages (NS & SSE) + /v1/models + /health parity.
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -96,6 +96,7 @@ struct GenRequest {
     std::vector<int32_t> gen_ids;
     int prev_keep = 0;
     int prev_tap_off = 0;
+    int pld_cooldown = 0;
     uint64_t rng_state = 0;
     double cal_num[5] = {2.0, 2.0, 2.0, 2.0, 2.0};
     double cal_den[5] = {2.0, 2.0, 2.0, 2.0, 2.0};
@@ -145,6 +146,7 @@ public:
     std::mutex pend_mtx;
     std::condition_variable pend_cv;
     std::deque<std::shared_ptr<GenRequest>> pending;
+    std::atomic<uint32_t> inflight_tok{0};
     std::atomic<bool> clear_cache_req{false};
     std::atomic<bool> stop_flag{false};
     std::thread worker;
@@ -153,11 +155,11 @@ public:
     std::list<PrefixEntry> prefix_lru;
     static constexpr size_t MAX_PREFIX_ENTRIES = (size_t)MAX_PREFIX_SLOTS;
 
-    // Recalibrated PR #1825 + M5 Ultra Wave C2 DSpark EMA timings (ms)
-    double t_ver_ema[7] = {0.0, 21.6, 26.5, 31.0, 35.5, 39.5, 43.4};
+    // Recalibrated PR #1825 + M5 Ultra Wave R5 DSpark EMA timings (ms)
+    double t_ver_ema[7] = {0.0, 20.9, 26.0, 30.8, 35.4, 39.9, 44.3};
     double t_drf_ema = 2.6;
-    double t_batch_base = 28.0;
-    double t_batch_per_tok = 2.6;
+    // Move 37 HETERO_BATCH concave per-B_tot (1..48) verification latency curve (ms)
+    double t_ver_bt_ema[49] = {};
     double t_drf_batch_ema = 4.0;
 
     // Telemetry
@@ -165,9 +167,16 @@ public:
     std::atomic<uint64_t> total_proposed{0};
     std::atomic<uint64_t> total_accepted{0};
     std::atomic<uint64_t> total_emitted{0};
+    std::atomic<uint64_t> total_pld_hits{0};
 
     NativeScheduler(Engine& e, std::string mid, double rs)
         : eng(e), model_id(std::move(mid)), ready_s(rs) {
+        // Initialize concave Zipfian/coupon-collector MoE verify latency table (ms)
+        t_ver_bt_ema[0] = 0.0;
+        for (int b = 1; b <= 48; ++b) {
+            double exp_e = 384.0 * (1.0 - std::pow(378.0 / 384.0, (double)b));
+            t_ver_bt_ema[b] = 15.5 + 0.80 * exp_e;
+        }
         worker = std::thread([this]() { run_loop(); });
     }
 
@@ -183,12 +192,54 @@ public:
         prefix_lru.clear();
     }
 
-    void submit(std::shared_ptr<GenRequest> req) {
+    void submit(std::shared_ptr<GenRequest> req, bool release_tok = false) {
         {
             std::lock_guard<std::mutex> lk(pend_mtx);
             pending.push_back(std::move(req));
+            if (release_tok) inflight_tok.fetch_sub(1, std::memory_order_acq_rel);
         }
         pend_cv.notify_one();
+    }
+
+    // Move 37 8-Gram Prompt-Lookup Hybrid (PLD): strictly lossless greedy draft proposal!
+    // Scans prompt_ids + gen_ids (up to 32K lookback) for exact 8-gram suffix match (requires total>=64, k>=3); tile-0 capped <= 5!
+    static int try_prompt_lookup_r5(const std::vector<int32_t>& prompt_ids,
+                                    const std::vector<int32_t>& gen_ids,
+                                    int max_k, int32_t* out_toks) {
+        if (max_k < 3) return 0;
+        const size_t np = prompt_ids.size();
+        const size_t ng_gen = gen_ids.size();
+        const size_t total = np + ng_gen;
+        if (total < 64u) return 0;
+        auto tok_at = [&](size_t idx) -> int32_t {
+            return (idx < np) ? prompt_ids[idx] : gen_ids[idx - np];
+        };
+        const int32_t last0 = tok_at(total - 1u);
+        const int32_t last1 = tok_at(total - 2u);
+        const size_t min_pos_base = (total > 32768u) ? (total - 32768u) : 0u;
+        constexpr int ng = 8;
+        const size_t lo = std::max(min_pos_base, (size_t)(ng - 1));
+        for (size_t pos = total - 2u; pos >= lo; --pos) {
+            if (tok_at(pos) == last0 && tok_at(pos - 1u) == last1) {
+                bool ok = true;
+                for (int j = 2; j < ng; ++j) {
+                    if (tok_at(pos - (size_t)j) != tok_at(total - 1u - (size_t)j)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    size_t avail = total - 1u - pos;
+                    int k = (int)std::min<size_t>((size_t)max_k, avail);
+                    if (k >= 3) {
+                        for (int i = 0; i < k; ++i) out_toks[i] = tok_at(pos + 1u + (size_t)i);
+                        return k;
+                    }
+                }
+            }
+            if (pos == lo) break;
+        }
+        return 0;
     }
 
     // Find longest 0-ULP valid cached prefix:
@@ -527,13 +578,14 @@ public:
                             return !pending.empty() || stop_flag.load();
                         });
                     }
-                    // Brief 2.5ms arrival coalescing ONLY when idle + first prompt is short (<=128 toks):
-                    // lets simultaneous c4/c8 requests batch into ONE prefill pass (0ms impact on >=129-tok prefill!)
-                    if (active.empty() && !pending.empty() && pending.size() < free_slots.size() &&
-                        pending.front()->prompt_ids.size() <= 128) {
-                        auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(2500);
+                    // TokGuard burst coalescing: ZERO wait penalty on c=1 (inflight_tok==0),
+                    // instant burst coalescing when concurrent c4/c8 requests are mid-tokenization!
+                    if (!pending.empty() && inflight_tok.load(std::memory_order_acquire) > 0 &&
+                        pending.size() < free_slots.size()) {
+                        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
                         pend_cv.wait_until(lk, deadline, [&]() {
-                            return pending.size() >= free_slots.size() || stop_flag.load();
+                            return inflight_tok.load(std::memory_order_acquire) == 0 ||
+                                   pending.size() >= free_slots.size() || stop_flag.load();
                         });
                     }
                     while (!pending.empty() && admit_q.size() < free_slots.size()) {
@@ -621,13 +673,38 @@ public:
                 int max_b = std::min(5, rem_budget - 1);
                 int32_t prop[8] = {};
                 float conf[8] = {};
-                auto td0 = std::chrono::steady_clock::now();
-                eng.dspark_append_and_propose(req->slot, req->prev_tap_off, req->prev_keep,
-                                              req->gen_ids.back(), max_b, true, prop, conf, nullptr);
-                double dt_drf = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-                t_drf_ema = 0.85 * t_drf_ema + 0.15 * dt_drf;
+                static bool no_pld = (std::getenv("DS41_NO_PLD") != nullptr);
+                bool used_pld = false;
+                double dt_drf = 0.0;
+                int R = 1;
 
-                int R = choose_bayes_r(*req, conf, max_b + 1);
+                if (!no_pld && req->temperature <= 0.0f && req->pld_cooldown == 0) {
+                    int32_t pld_toks[8] = {};
+                    int k_pld = try_prompt_lookup_r5(req->prompt_ids, req->gen_ids, max_b, pld_toks);
+                    if (k_pld >= 2) {
+                        auto td0 = std::chrono::steady_clock::now();
+                        // CRITICAL: keep dspark_kv 100% synced before forward_slot overwrites dspark_tap_buf!
+                        if (req->prev_keep > 0) {
+                            eng.dspark_append_context(req->slot, req->prev_keep, req->prev_tap_off);
+                            req->prev_keep = 0;
+                        }
+                        dt_drf = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                        prop[0] = req->gen_ids.back();
+                        for (int i = 0; i < k_pld; ++i) prop[i + 1] = pld_toks[i];
+                        R = k_pld + 1;
+                        used_pld = true;
+                        total_pld_hits.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                if (!used_pld) {
+                    if (req->pld_cooldown > 0) --req->pld_cooldown;
+                    auto td0 = std::chrono::steady_clock::now();
+                    eng.dspark_append_and_propose(req->slot, req->prev_tap_off, req->prev_keep,
+                                                  req->gen_ids.back(), max_b, true, prop, conf, nullptr);
+                    dt_drf = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                    t_drf_ema = 0.85 * t_drf_ema + 0.15 * dt_drf;
+                    R = choose_bayes_r(*req, conf, max_b + 1);
+                }
                 float inv_t = (req->temperature > 0.0f) ? (1.0f / std::max(req->temperature, 1e-6f)) : 0.0f;
                 float inv_ts[8];
                 for (int i = 0; i < R; ++i) inv_ts[i] = inv_t;
@@ -662,11 +739,15 @@ public:
                     }
                 }
                 if (trace_c1) {
-                    fprintf(stderr, "[trace_c1] pos=%d R=%d keep=%d drf=%.2fms ver=%.2fms\n",
-                            eng.slots[req->slot].pos, R, keep, dt_drf, dt_ver);
+                    fprintf(stderr, "[trace_c1] pos=%d R=%d keep=%d pld=%d drf=%.2fms ver=%.2fms\n",
+                            eng.slots[req->slot].pos, R, keep, used_pld ? 1 : 0, dt_drf, dt_ver);
                 }
                 if (R > 1) {
-                    update_cal(*req, conf, acc_flags, std::min(keep, R - 1));
+                    if (used_pld) {
+                        if (keep < 3) req->pld_cooldown = 8;
+                    } else {
+                        update_cal(*req, conf, acc_flags, std::min(keep, R - 1));
+                    }
                     if (keep < R) eng.rollback_slot(req->slot, keep);
                 }
                 req->prev_tap_off = 0;
@@ -739,55 +820,55 @@ public:
                     }
                 }
 
-                // Multi-Stream Marginal-Cost Bayes-Optimal R* Allocation (up to M_tot <= 48 -> full R=6 across c=8!)
+                // Move 37 HETERO_BATCH: Per-Stream Marginal-Gain Global-Optimum Bayes Packing (B_tot <= 48)!
+                // Starts EVERY stream at lens[idx]=1, sorts all marginal candidates (cum_ps[idx][j], idx) descending,
+                // and picks exact global argmax of E[emit] / (t_drf_batch_ema + t_ver_bt_ema[B_tot])!
                 int lens[MAX_SLOTS], max_rs[MAX_SLOTS];
                 double cum_ps[MAX_SLOTS][6];
-                double e_tot = 0.0;
-                int m_tot = 0;
+                struct MargCand { double gain; int idx; };
+                MargCand cands[MAX_SLOTS * 5];
+                int n_cands = 0;
+                int m_base = 0;
+                double e_base = 0.0;
                 for (int idx = 0; idx < n_reqs; ++idx) {
                     auto& r = active[(size_t)idx];
                     int rem_budget = r->max_tokens - (int)r->gen_ids.size();
+                    lens[idx] = 1;
+                    m_base += 1;
+                    e_base += 1.0;
+                    cum_ps[idx][0] = 1.0;
                     if (rem_budget <= 1) {
-                        lens[idx] = 1;
                         max_rs[idx] = 1;
-                        cum_ps[idx][0] = 1.0;
-                        e_tot += 1.0;
                     } else {
                         int mr = std::min(6, rem_budget);
-                        cum_ps[idx][0] = 1.0;
+                        max_rs[idx] = mr;
                         double prod = 1.0;
                         for (int j = 0; j < mr - 1; ++j) {
                             double p_raw = 1.0 / (1.0 + std::exp(-(double)confs_flat[idx * 8 + j] * 1.8 - 0.1));
                             double mult = std::max(0.35, std::min(1.8, r->cal_num[j] / std::max(r->cal_den[j], 1e-3)));
                             prod *= std::max(0.02, std::min(0.99, p_raw * mult));
                             cum_ps[idx][j + 1] = prod;
-                        }
-                        lens[idx] = 2;
-                        max_rs[idx] = mr;
-                        e_tot += 1.0 + cum_ps[idx][1];
-                    }
-                    m_tot += lens[idx];
-                }
-                while (m_tot < 48) {
-                    int best_i = -1;
-                    double best_gain = -1.0;
-                    for (int idx = 0; idx < n_reqs; ++idx) {
-                        if (lens[idx] < max_rs[idx]) {
-                            double g = cum_ps[idx][lens[idx]];
-                            if (g > best_gain) { best_gain = g; best_i = idx; }
+                            cands[n_cands++] = {prod, idx};
                         }
                     }
-                    if (best_i < 0) break;
-                    double t_cur = t_batch_base + t_batch_per_tok * m_tot + t_drf_batch_ema;
-                    double t_nxt = t_cur + t_batch_per_tok;
-                    if ((e_tot + best_gain) / t_nxt > e_tot / t_cur) {
-                        lens[best_i] += 1;
-                        m_tot += 1;
-                        e_tot += best_gain;
-                    } else {
-                        break;
+                }
+                std::stable_sort(cands, cands + n_cands, [](const MargCand& a, const MargCand& b) {
+                    return a.gain > b.gain;
+                });
+                int max_add = std::min(n_cands, 48 - m_base);
+                double best_rate = e_base / (t_drf_batch_ema + t_ver_bt_ema[m_base]);
+                int best_k = 0;
+                double e_acc = e_base;
+                for (int k = 1; k <= max_add; ++k) {
+                    e_acc += cands[k - 1].gain;
+                    double rate = e_acc / (t_drf_batch_ema + t_ver_bt_ema[m_base + k]);
+                    if (rate > best_rate) {
+                        best_rate = rate;
+                        best_k = k;
                     }
                 }
+                for (int k = 0; k < best_k; ++k) lens[cands[k].idx] += 1;
+                int m_tot = m_base + best_k;
 
                 int slot_ids[MAX_SLOTS];
                 const int32_t* tok_ptrs[MAX_SLOTS];
@@ -812,10 +893,20 @@ public:
                     active.clear();
                     continue;
                 }
-                if (m_tot >= 4 && dt_vb < 350.0) {
-                    double pred = t_batch_base + t_batch_per_tok * m_tot;
-                    double err = dt_vb - pred;
-                    t_batch_per_tok = std::max(1.5, std::min(6.0, t_batch_per_tok + 0.015 * err * (m_tot / 16.0)));
+                if (m_tot >= 2 && m_tot <= 48 && dt_vb < 400.0) {
+                    double clamped = std::max(0.65 * t_ver_bt_ema[m_tot], std::min(1.45 * t_ver_bt_ema[m_tot], dt_vb));
+                    t_ver_bt_ema[m_tot] = 0.80 * t_ver_bt_ema[m_tot] + 0.20 * clamped;
+                    if (m_tot > 2) {
+                        double scale = clamped / std::max(1.0, t_ver_bt_ema[m_tot]);
+                        t_ver_bt_ema[m_tot - 1] = 0.94 * t_ver_bt_ema[m_tot - 1] + 0.06 * (t_ver_bt_ema[m_tot - 1] * scale);
+                    }
+                    if (m_tot < 48) {
+                        double scale = clamped / std::max(1.0, t_ver_bt_ema[m_tot]);
+                        t_ver_bt_ema[m_tot + 1] = 0.94 * t_ver_bt_ema[m_tot + 1] + 0.06 * (t_ver_bt_ema[m_tot + 1] * scale);
+                    }
+                    for (int b = 2; b <= 48; ++b) {
+                        if (t_ver_bt_ema[b] < t_ver_bt_ema[b - 1] + 0.5) t_ver_bt_ema[b] = t_ver_bt_ema[b - 1] + 0.5;
+                    }
                 }
 
                 int off = 0;
@@ -991,6 +1082,22 @@ static bool hit_stop_string(const std::string& full_text, const std::vector<std:
     return false;
 }
 
+struct TokGuard {
+    NativeScheduler* s;
+    bool active = true;
+    explicit TokGuard(NativeScheduler* sch) : s(sch) {
+        s->inflight_tok.fetch_add(1, std::memory_order_relaxed);
+    }
+    void disarm() { active = false; }
+    ~TokGuard() {
+        if (active) {
+            if (s->inflight_tok.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                s->pend_cv.notify_one();
+            }
+        }
+    }
+};
+
 static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
     int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -1016,6 +1123,7 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
         ss.set("proposed", JsonVal::make_int((int64_t)prop));
         ss.set("accepted", JsonVal::make_int((int64_t)acc));
         ss.set("emitted", JsonVal::make_int((int64_t)em));
+        ss.set("pld_hits", JsonVal::make_int((int64_t)sched.total_pld_hits.load()));
         ss.set("accept_pct", JsonVal::make_double(std::round(10000.0 * (double)acc / (double)std::max<uint64_t>(1, prop)) / 100.0));
         ss.set("mean_emit", JsonVal::make_double(std::round(1000.0 * (double)em / (double)std::max<uint64_t>(1, cyc)) / 1000.0));
         j.set("spec_stats", std::move(ss));
@@ -1077,6 +1185,7 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
     }
 
     if (method == "POST" && path == "/v1/chat/completions") {
+        TokGuard tg(&sched);
         JsonVal jbody;
         if (!JsonParser::parse(body, jbody)) {
             send_json_resp(fd, 400, "Bad Request", "{\"error\":\"invalid json\"}");
@@ -1120,7 +1229,8 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
         const int prompt_tokens = (int)req->prompt_ids.size();
         const int64_t created = (int64_t)::time(nullptr);
         const std::string req_id = req->req_id;
-        sched.submit(req);
+        tg.disarm();
+        sched.submit(req, true);
 
         StreamTextDecoder dec;
         dec.in_thinking = start_in_thinking;
@@ -1264,7 +1374,188 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
         return;
     }
 
+    if (method == "POST" && path == "/v1/completions") {
+        TokGuard tg(&sched);
+        JsonVal jbody;
+        if (!JsonParser::parse(body, jbody)) {
+            send_json_resp(fd, 400, "Bad Request", "{\"error\":\"invalid json\"}");
+            ::close(fd);
+            return;
+        }
+        std::string prompt_str;
+        if (const JsonVal* pv = jbody.get("prompt")) {
+            if (pv->is_str()) prompt_str = pv->s;
+            else if (pv->is_array() && !pv->a.empty() && pv->a[0].is_str()) prompt_str = pv->a[0].s;
+        }
+        std::vector<int32_t> prompt_ids = tok.encode(prompt_str);
+        if (prompt_ids.empty() || prompt_ids[0] != 0) {
+            prompt_ids.insert(prompt_ids.begin(), 0); // BOS <｜begin▁of▁sentence｜>
+        }
+
+        auto req = std::make_shared<GenRequest>();
+        req->req_id = make_id("cmpl-");
+        req->prompt_ids = std::move(prompt_ids);
+        if (const JsonVal* v = jbody.get("max_tokens"); v && v->is_number()) req->max_tokens = (int)v->as_int();
+        else req->max_tokens = 256;
+        if (const JsonVal* v = jbody.get("temperature"); v && v->is_number()) req->temperature = (float)v->as_double();
+        if (const JsonVal* v = jbody.get("top_p"); v && v->is_number()) req->top_p = (float)v->as_double();
+        if (const JsonVal* v = jbody.get("top_k"); v && v->is_number()) req->top_k = (int)v->as_int();
+        if (const JsonVal* v = jbody.get("stop")) {
+            if (v->is_str()) req->stop_strings.push_back(v->s);
+            else if (v->is_array()) for (const auto& s : v->a) if (s.is_str()) req->stop_strings.push_back(s.s);
+        }
+        req->start_in_thinking = false;
+        if (const JsonVal* v = jbody.get("no_dspark"); v && v->is_bool()) req->no_dspark = v->b;
+        req->init_rng_and_cal();
+
+        bool stream = jbody.get("stream") ? jbody.get("stream")->as_bool(false) : false;
+        bool echo = jbody.get("echo") ? jbody.get("echo")->as_bool(false) : false;
+        bool include_usage = true;
+        if (const JsonVal* so = jbody.get("stream_options"); so && so->is_object()) {
+            if (const JsonVal* iu = so->get("include_usage"); iu && iu->is_bool()) include_usage = iu->b;
+        }
+
+        const int prompt_tokens = (int)req->prompt_ids.size();
+        const int64_t created = (int64_t)::time(nullptr);
+        const std::string req_id = req->req_id;
+        tg.disarm();
+        sched.submit(req, true);
+
+        StreamTextDecoder dec;
+        dec.in_thinking = false;
+        dec.has_content = true;
+
+        if (!stream) {
+            int comp_toks = 0, cached_toks = 0;
+            const char* finish_reason = "length";
+            std::string text_all = echo ? prompt_str : std::string();
+            std::string dt, dc;
+            TokenEvent ev;
+            while (req->pop_event(ev)) {
+                if (ev.is_error) {
+                    send_json_resp(fd, 500, "Internal Server Error", "{\"error\":\"" + ev.error_msg + "\"}");
+                    ::close(fd);
+                    return;
+                }
+                ++comp_toks;
+                cached_toks = ev.cached_tokens;
+                if (ev.token_id != StreamTextDecoder::EOS_ID) {
+                    dec.push(ev.token_id, tok.id_to_bytes, tok.is_special, dt, dc);
+                    if (!dt.empty()) text_all += dt;
+                    if (!dc.empty()) text_all += dc;
+                }
+                if (!req->stop_strings.empty() && hit_stop_string(text_all, req->stop_strings)) {
+                    finish_reason = "stop";
+                    req->cancelled.store(true);
+                    break;
+                }
+                if (ev.finish_reason != 0) {
+                    finish_reason = (ev.finish_reason == 1) ? "stop" : "length";
+                    break;
+                }
+            }
+            JsonVal ch = JsonVal::make_object();
+            ch.set("index", JsonVal::make_int(0));
+            ch.set("text", JsonVal::make_str(text_all));
+            ch.set("logprobs", JsonVal::make_null());
+            ch.set("finish_reason", JsonVal::make_str(finish_reason));
+            JsonVal choices = JsonVal::make_array();
+            choices.push(std::move(ch));
+            JsonVal ptd = JsonVal::make_object();
+            ptd.set("cached_tokens", JsonVal::make_int(cached_toks));
+            JsonVal usage = JsonVal::make_object();
+            usage.set("prompt_tokens", JsonVal::make_int(prompt_tokens));
+            usage.set("completion_tokens", JsonVal::make_int(comp_toks));
+            usage.set("total_tokens", JsonVal::make_int(prompt_tokens + comp_toks));
+            usage.set("prompt_tokens_details", std::move(ptd));
+            JsonVal resp = JsonVal::make_object();
+            resp.set("id", JsonVal::make_str(req_id));
+            resp.set("object", JsonVal::make_str("text_completion"));
+            resp.set("created", JsonVal::make_int(created));
+            resp.set("model", JsonVal::make_str(sched.model_id));
+            resp.set("choices", std::move(choices));
+            resp.set("usage", std::move(usage));
+            send_json_resp(fd, 200, "OK", resp.dump());
+            ::close(fd);
+            return;
+        }
+
+        // Streaming SSE for /v1/completions
+        if (!send_sse_headers(fd)) { req->cancelled.store(true); ::close(fd); return; }
+        int comp_toks = 0, cached_toks = 0;
+        std::string dt, dc, acc_text, frame;
+        frame.reserve(512);
+        if (echo && !prompt_str.empty()) {
+            frame = "data: {\"id\":\"" + req_id + "\",\"object\":\"text_completion\",\"created\":" +
+                    std::to_string(created) + ",\"model\":\"" + sched.model_id +
+                    "\",\"choices\":[{\"index\":0,\"text\":";
+            JsonVal::append_escaped_str(frame, prompt_str);
+            frame += ",\"logprobs\":null,\"finish_reason\":null}]}\n\n";
+            if (!send_all(fd, frame.data(), frame.size())) { req->cancelled.store(true); ::close(fd); return; }
+        }
+        TokenEvent ev;
+        while (req->pop_event(ev)) {
+            if (ev.is_error) {
+                frame = "data: {\"error\":{\"message\":\"" + ev.error_msg + "\"}}\n\n";
+                send_all(fd, frame.data(), frame.size());
+                break;
+            }
+            ++comp_toks;
+            cached_toks = ev.cached_tokens;
+            dt.clear(); dc.clear();
+            if (ev.token_id != StreamTextDecoder::EOS_ID) {
+                dec.push(ev.token_id, tok.id_to_bytes, tok.is_special, dt, dc);
+            }
+            std::string piece = dt + dc;
+            if (!req->stop_strings.empty() && !piece.empty()) {
+                acc_text += piece;
+                if (hit_stop_string(acc_text, req->stop_strings)) {
+                    ev.finish_reason = 1;
+                    req->cancelled.store(true);
+                }
+            }
+            if (!piece.empty()) {
+                frame.clear();
+                frame += "data: {\"id\":\""; frame += req_id;
+                frame += "\",\"object\":\"text_completion\",\"created\":";
+                frame += std::to_string(created);
+                frame += ",\"model\":\""; frame += sched.model_id;
+                frame += "\",\"choices\":[{\"index\":0,\"text\":";
+                JsonVal::append_escaped_str(frame, piece);
+                frame += ",\"logprobs\":null,\"finish_reason\":null}]}\n\n";
+                if (!send_all(fd, frame.data(), frame.size())) {
+                    req->cancelled.store(true);
+                    break;
+                }
+            }
+            if (ev.finish_reason != 0) {
+                const char* fr = (ev.finish_reason == 1) ? "stop" : "length";
+                frame.clear();
+                frame += "data: {\"id\":\""; frame += req_id;
+                frame += "\",\"object\":\"text_completion\",\"created\":";
+                frame += std::to_string(created);
+                frame += ",\"model\":\""; frame += sched.model_id;
+                frame += "\",\"choices\":[{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":\"";
+                frame += fr; frame += "\"}]";
+                if (include_usage) {
+                    frame += ",\"usage\":{\"prompt_tokens\":"; frame += std::to_string(prompt_tokens);
+                    frame += ",\"completion_tokens\":"; frame += std::to_string(comp_toks);
+                    frame += ",\"total_tokens\":"; frame += std::to_string(prompt_tokens + comp_toks);
+                    frame += ",\"prompt_tokens_details\":{\"cached_tokens\":"; frame += std::to_string(cached_toks);
+                    frame += "}}";
+                }
+                frame += "}\n\ndata: [DONE]\n\n";
+                send_all(fd, frame.data(), frame.size());
+                break;
+            }
+        }
+        req->cancelled.store(true);
+        ::close(fd);
+        return;
+    }
+
     if (method == "POST" && path == "/v1/messages") {
+        TokGuard tg(&sched);
         JsonVal jbody;
         if (!JsonParser::parse(body, jbody)) {
             send_json_resp(fd, 400, "Bad Request", "{\"error\":\"invalid json\"}");
@@ -1323,7 +1614,8 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
         bool stream = jbody.get("stream") ? jbody.get("stream")->as_bool(false) : false;
         const int prompt_tokens = (int)req->prompt_ids.size();
         const std::string msg_id = req->req_id;
-        sched.submit(req);
+        tg.disarm();
+        sched.submit(req, true);
 
         StreamTextDecoder dec;
         dec.in_thinking = start_in_thinking;

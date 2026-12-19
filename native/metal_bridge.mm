@@ -62,6 +62,7 @@ struct MMContext {
     size_t const_offset;
     bool residency_dirty;
     int residency_attach_countdown;
+    id<NSObject> latency_activity;
 
     // Metal 4 IOGPU residency keepalive: prevents macOS 27's ~2.5s idle-unwire collector
     // from unwiring 436 GiB arenas during RDMA waits, weight pread, or idle server gaps
@@ -202,6 +203,9 @@ MMContext* mm_init(const char* metallib_path) {
         ctx->const_offset = 0;
         ctx->residency_dirty = false;
         ctx->residency_attach_countdown = 1;
+        ctx->latency_activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
+                              reason:@"deepseek-v41-metal realtime Metal4 inference"];
         pthread_mutex_init(&ctx->queue_lock, nullptr);
         ctx->ka_started = false;
         ctx->ka_stop.store(false, std::memory_order_relaxed);
@@ -301,6 +305,10 @@ void mm_destroy(MMContext* ctx) {
             ctx->const_buf->buf = nil;
             delete ctx->const_buf;
             ctx->const_buf = nullptr;
+        }
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
         }
         ctx->queue = nil;
         ctx->residency = nil;
@@ -415,7 +423,7 @@ int mm_residency_commit(MMContext* ctx) {
             [ctx->residency commit];
             [ctx->residency requestResidency];
             ctx->residency_dirty = false;
-            ctx->residency_attach_countdown = 1;
+            ctx->residency_attach_countdown = 0;
             ctx->ka_armed.store(true, std::memory_order_release);
             ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
         }
@@ -548,10 +556,9 @@ int mm_cmd_begin(MMContext* ctx) {
         ctx->cmdbuf = ctx->cmdbufs[ctx->ring_idx];
         [alloc reset];
         [ctx->cmdbuf beginCommandBufferWithAllocator:alloc];
-        if (ctx->residency_attach_countdown > 0) {
-            [ctx->cmdbuf useResidencySet:ctx->residency];
-            ctx->residency_attach_countdown--;
-        }
+        // Note: ctx->residency is already attached to ctx->queue via [queue addResidencySet:res];
+        // Do NOT call [ctx->cmdbuf useResidencySet:ctx->residency] as well — Metal 4 IOGPU
+        // double-counts preparedBytes (2x 295 GiB > 480 GiB) and triggers FAILED To Free faults!
         ctx->const_offset = (size_t)ctx->ring_idx * CONST_SLOT_SIZE;
         return 0;
     }

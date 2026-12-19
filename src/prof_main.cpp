@@ -128,7 +128,8 @@ int main(int argc, char** argv) {
                     }
                     mm_enc_barrier(eng.ctx);
 
-                    mm_enc_set_pipeline(eng.ctx, eng.p_csa2_flash_nax);
+                    bool use_h64 = (M > 64);
+                    mm_enc_set_pipeline(eng.ctx, use_h64 ? eng.p_csa2_flash_nax_h64 : eng.p_csa2_flash_nax);
                     CSA2NaxParams p{(uint32_t)M, 0u, w_s, c_s, WIN_CAP, 128u, 1u, 0u, 1.0f / std::sqrt(512.0f)};
                     mm_argtable_set_addr(eng.at, 0, eng.q_buf.gpu_addr);
                     mm_argtable_set_addr(eng.at, 1, eng.kv_win_bf16.gpu_addr);
@@ -142,7 +143,7 @@ int main(int argc, char** argv) {
                     mm_argtable_set_addr(eng.at, 9, sl.kv_comp[0].gpu_addr);
                     mm_argtable_set_addr(eng.at, 10, mm_push_constants(eng.ctx, &p, sizeof(p)));
                     mm_enc_set_argtable(eng.ctx, eng.at);
-                    mm_enc_dispatch_tg(eng.ctx, 2u, (uint32_t)M, 1, 256, 1, 1);
+                    mm_enc_dispatch_tg(eng.ctx, use_h64 ? 1u : 2u, (uint32_t)M, 1, 256, 1, 1);
                     mm_enc_barrier(eng.ctx);
                 }
             }
@@ -158,9 +159,23 @@ int main(int argc, char** argv) {
         double t_shared = time_cb(eng, iters, [&]() {
             for (int l = 0; l < 40; ++l) {
                 const auto& b = eng.W.layers[l];
-                eng.enc_mxfp8_pair(eng.x_q_buf.gpu_addr,
-                                   b.shared_w1, eng.shared_inter_buf.gpu_addr, MOE_INTER,
-                                   b.shared_w3, eng.shared_up_buf.gpu_addr,    MOE_INTER, M, H_DIM);
+                if (M > 64) {
+                    mm_enc_set_pipeline(eng.ctx, eng.p_shared_w13_nax_bk128);
+                    SharedW13Bk128Params sp{(uint32_t)M, MOE_INTER, H_DIM, SWIGLU_LIMIT};
+                    mm_argtable_set_addr(eng.at, 0, eng.x_q_buf.gpu_addr);
+                    mm_argtable_set_addr(eng.at, 1, b.shared_w1.w.gpu_addr);
+                    mm_argtable_set_addr(eng.at, 2, b.shared_w1.s.gpu_addr);
+                    mm_argtable_set_addr(eng.at, 3, b.shared_w3.w.gpu_addr);
+                    mm_argtable_set_addr(eng.at, 4, b.shared_w3.s.gpu_addr);
+                    mm_argtable_set_addr(eng.at, 5, eng.shared_inter_buf.gpu_addr);
+                    mm_argtable_set_addr(eng.at, 6, mm_push_constants(eng.ctx, &sp, sizeof(sp)));
+                    mm_enc_set_argtable(eng.ctx, eng.at);
+                    mm_enc_dispatch_tg(eng.ctx, MOE_INTER / 32u, ((uint32_t)M + 127u) / 128u, 1, 128, 1, 1);
+                } else {
+                    eng.enc_mxfp8_pair(eng.x_q_buf.gpu_addr,
+                                       b.shared_w1, eng.shared_inter_buf.gpu_addr, MOE_INTER,
+                                       b.shared_w3, eng.shared_up_buf.gpu_addr,    MOE_INTER, M, H_DIM);
+                }
                 mm_enc_barrier(eng.ctx);
                 eng.enc_mxfp8(eng.shared_inter_buf.gpu_addr, b.shared_w2, eng.shared_out_buf.gpu_addr, M, H_DIM, MOE_INTER);
                 mm_enc_barrier(eng.ctx);
@@ -223,9 +238,8 @@ int main(int argc, char** argv) {
                     mm_enc_dispatch_tg_indirect(eng.ctx, eng.indirect_w2_buf.gpu_addr, 128, 1, 1);
                     mm_enc_barrier(eng.ctx);
                 } else {
-                    uint32_t nt13 = MOE_INTER / 64u, nt2 = H_DIM / 64u;
                     mm_enc_set_pipeline(eng.ctx, eng.p_moe_build_bkt);
-                    MoEBucketBuildParams bp{(uint32_t)M, TOP_K, N_EXPERTS, nt13 * 2u, nt2};
+                    MoEBucketBuildParams bp{(uint32_t)M, TOP_K, N_EXPERTS, MOE_INTER / 32u, H_DIM / 64u};
                     mm_argtable_set_addr(eng.at, 0, eng.topk_ids_buf.gpu_addr);
                     mm_argtable_set_addr(eng.at, 1, eng.uniq_exp_buf.gpu_addr);
                     mm_argtable_set_addr(eng.at, 2, eng.uniq_start_buf.gpu_addr);
@@ -251,61 +265,45 @@ int main(int argc, char** argv) {
                     mm_enc_dispatch_tg(eng.ctx, (H_DIM / 4u + 31u) / 32u, ((uint32_t)(M * TOP_K) + 3u) / 4u, 1, 32, 4, 1);
                     mm_enc_barrier(eng.ctx);
 
-                    MMPipeline* bkt_psos[4] = {eng.p_moe_sg_nax_16, eng.p_moe_sg_nax_32, eng.p_moe_sg_nax_64, eng.p_moe_sg_nax_128};
-                    uint32_t    bkt_tg[4]   = {128u, 128u, 128u, 128u};
-                    MoESgNaxParams p13{MOE_INTER, H_DIM, 1u, nt13, 0u};
+                    MMPipeline* w13_psos[4] = {eng.p_moe_w13_bk128_16, eng.p_moe_w13_bk128_32, eng.p_moe_w13_bk128_64, eng.p_moe_w13_bk128_128};
+                    MMPipeline* w2_psos[4]  = {eng.p_moe_w2_bk128_16,  eng.p_moe_w2_bk128_32,  eng.p_moe_w2_bk128_64,  eng.p_moe_w2_bk128_128};
+                    MoeW13Bk128Params p13{MOE_INTER, H_DIM, SWIGLU_LIMIT, 0u};
                     uint64_t p13_a = mm_push_constants(eng.ctx, &p13, sizeof(p13));
                     for (int bkt = 3; bkt >= 0; --bkt) {
-                        mm_enc_set_pipeline(eng.ctx, bkt_psos[bkt]);
+                        mm_enc_set_pipeline(eng.ctx, w13_psos[bkt]);
                         mm_argtable_set_addr(eng.at, 0, eng.moe_x_sorted_h.gpu_addr);
                         mm_argtable_set_addr(eng.at, 1, b.experts_w1.w.gpu_addr);
                         mm_argtable_set_addr(eng.at, 2, b.experts_w1.s.gpu_addr);
                         mm_argtable_set_addr(eng.at, 3, b.experts_w3.w.gpu_addr);
                         mm_argtable_set_addr(eng.at, 4, b.experts_w3.s.gpu_addr);
-                        mm_argtable_set_addr(eng.at, 5, eng.uniq_exp_buf.gpu_addr   + (size_t)bkt * 1024u * 4u);
-                        mm_argtable_set_addr(eng.at, 6, eng.uniq_start_buf.gpu_addr + (size_t)bkt * 1024u * 4u);
-                        mm_argtable_set_addr(eng.at, 7, eng.uniq_cnt_buf.gpu_addr   + (size_t)bkt * 1024u * 4u);
-                        mm_argtable_set_addr(eng.at, 8, eng.pair_slot_buf.gpu_addr);
-                        mm_argtable_set_addr(eng.at, 9, eng.moe_gate_buf.gpu_addr);
-                        mm_argtable_set_addr(eng.at, 10, eng.moe_up_buf.gpu_addr);
+                        mm_argtable_set_addr(eng.at, 5, eng.topk_w_buf.gpu_addr);
+                        mm_argtable_set_addr(eng.at, 6, eng.uniq_exp_buf.gpu_addr   + (size_t)bkt * 1024u * 4u);
+                        mm_argtable_set_addr(eng.at, 7, eng.uniq_start_buf.gpu_addr + (size_t)bkt * 1024u * 4u);
+                        mm_argtable_set_addr(eng.at, 8, eng.uniq_cnt_buf.gpu_addr   + (size_t)bkt * 1024u * 4u);
+                        mm_argtable_set_addr(eng.at, 9, eng.pair_slot_buf.gpu_addr);
+                        mm_argtable_set_addr(eng.at, 10, eng.moe_inter_buf.gpu_addr);
                         mm_argtable_set_addr(eng.at, 11, eng.n_uniq_buf.gpu_addr + (size_t)bkt * 4u);
                         mm_argtable_set_addr(eng.at, 12, p13_a);
                         mm_enc_set_argtable(eng.ctx, eng.at);
-                        mm_enc_dispatch_tg_indirect(eng.ctx, eng.indirect_w13_buf.gpu_addr + (size_t)bkt * 16u, bkt_tg[bkt], 1, 1);
+                        mm_enc_dispatch_tg_indirect(eng.ctx, eng.indirect_w13_buf.gpu_addr + (size_t)bkt * 16u, 128u, 1, 1);
                     }
                     mm_enc_barrier(eng.ctx);
 
-                    mm_enc_set_pipeline(eng.ctx, eng.p_swiglu_sorted_h);
-                    SwiGLUSortedParams sp{(uint32_t)(M * TOP_K), MOE_INTER, SWIGLU_LIMIT};
-                    mm_argtable_set_addr(eng.at, 0, eng.moe_gate_buf.gpu_addr);
-                    mm_argtable_set_addr(eng.at, 1, eng.moe_up_buf.gpu_addr);
-                    mm_argtable_set_addr(eng.at, 2, eng.topk_w_buf.gpu_addr);
-                    mm_argtable_set_addr(eng.at, 3, eng.pair_slot_buf.gpu_addr);
-                    mm_argtable_set_addr(eng.at, 4, eng.moe_inter_buf.gpu_addr);
-                    mm_argtable_set_addr(eng.at, 5, mm_push_constants(eng.ctx, &sp, sizeof(sp)));
-                    mm_enc_set_argtable(eng.ctx, eng.at);
-                    mm_enc_dispatch_tg(eng.ctx, ((uint32_t)(M * TOP_K) * MOE_INTER + 255u) / 256u, 1, 1, 256, 1, 1);
-                    mm_enc_barrier(eng.ctx);
-
-                    MoESgNaxParams p2{H_DIM, MOE_INTER, 0u, 0u, 0u};
+                    MoeW13Bk128Params p2{H_DIM, MOE_INTER, 0.0f, 0u};
                     uint64_t p2_a = mm_push_constants(eng.ctx, &p2, sizeof(p2));
                     for (int bkt = 3; bkt >= 0; --bkt) {
-                        mm_enc_set_pipeline(eng.ctx, bkt_psos[bkt]);
+                        mm_enc_set_pipeline(eng.ctx, w2_psos[bkt]);
                         mm_argtable_set_addr(eng.at, 0, eng.moe_inter_buf.gpu_addr);
                         mm_argtable_set_addr(eng.at, 1, b.experts_w2.w.gpu_addr);
                         mm_argtable_set_addr(eng.at, 2, b.experts_w2.s.gpu_addr);
-                        mm_argtable_set_addr(eng.at, 3, b.experts_w2.w.gpu_addr);
-                        mm_argtable_set_addr(eng.at, 4, b.experts_w2.s.gpu_addr);
-                        mm_argtable_set_addr(eng.at, 5, eng.uniq_exp_buf.gpu_addr   + (size_t)bkt * 1024u * 4u);
-                        mm_argtable_set_addr(eng.at, 6, eng.uniq_start_buf.gpu_addr + (size_t)bkt * 1024u * 4u);
-                        mm_argtable_set_addr(eng.at, 7, eng.uniq_cnt_buf.gpu_addr   + (size_t)bkt * 1024u * 4u);
-                        mm_argtable_set_addr(eng.at, 8, eng.pair_slot_buf.gpu_addr);
-                        mm_argtable_set_addr(eng.at, 9, eng.moe_routed_buf.gpu_addr);
-                        mm_argtable_set_addr(eng.at, 10, eng.moe_routed_buf.gpu_addr);
-                        mm_argtable_set_addr(eng.at, 11, eng.n_uniq_buf.gpu_addr + (size_t)bkt * 4u);
-                        mm_argtable_set_addr(eng.at, 12, p2_a);
+                        mm_argtable_set_addr(eng.at, 3, eng.uniq_exp_buf.gpu_addr   + (size_t)bkt * 1024u * 4u);
+                        mm_argtable_set_addr(eng.at, 4, eng.uniq_start_buf.gpu_addr + (size_t)bkt * 1024u * 4u);
+                        mm_argtable_set_addr(eng.at, 5, eng.uniq_cnt_buf.gpu_addr   + (size_t)bkt * 1024u * 4u);
+                        mm_argtable_set_addr(eng.at, 6, eng.moe_routed_buf.gpu_addr);
+                        mm_argtable_set_addr(eng.at, 7, eng.n_uniq_buf.gpu_addr + (size_t)bkt * 4u);
+                        mm_argtable_set_addr(eng.at, 8, p2_a);
                         mm_enc_set_argtable(eng.ctx, eng.at);
-                        mm_enc_dispatch_tg_indirect(eng.ctx, eng.indirect_w2_buf.gpu_addr + (size_t)bkt * 16u, bkt_tg[bkt], 1, 1);
+                        mm_enc_dispatch_tg_indirect(eng.ctx, eng.indirect_w2_buf.gpu_addr + (size_t)bkt * 16u, 128u, 1, 1);
                     }
                     mm_enc_barrier(eng.ctx);
                 }

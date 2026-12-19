@@ -390,6 +390,27 @@ struct EngramDirectTable {
         }
     }
 
+    // Fast RowCache-only check: returns true if 100% cache hit (zero SSD I/O -> no GPU CB split needed!).
+    // If any row misses, returns false so caller can overlap SSD reads with L0..L13 GPU compute!
+    bool try_gather_cached(const int64_t* row_ids, int count, uint8_t* out_w, uint8_t* out_s) {
+        if (count <= 0) return true;
+        if (!cache.enabled || scale_ram.empty()) return false;
+        {
+            std::lock_guard<std::mutex> lk(cache.cache_mtx);
+            for (int i = 0; i < count; ++i) {
+                uint32_t r = (uint32_t)row_ids[i];
+                if (!cache.lookup_locked(r, out_w + (size_t)i * 256u)) {
+                    return false;
+                }
+            }
+        }
+        const uint8_t* sr = scale_ram.data();
+        for (int i = 0; i < count; ++i) {
+            std::memcpy(out_s + (size_t)i * 8u, sr + (size_t)row_ids[i] * 8u, 8u);
+        }
+        return true;
+    }
+
     void gather_rows(EngramReadPool& pool, const int64_t* row_ids, int count, uint8_t* out_w, uint8_t* out_s) {
         if (count <= 0) return;
 
@@ -543,6 +564,14 @@ struct EngramEngine {
         if (table_idx >= 0 && table_idx < N_TABLES) {
             tables[table_idx].gather_rows(read_pool, row_ids, count, out_w, out_s);
         }
+    }
+
+    // Returns true if 100% satisfied from RAM RowCache (0 SSD I/O); else launches async prefetch and returns false!
+    bool gather_or_prefetch_async(int table_idx, const int64_t* row_ids, int count, uint8_t* out_w, uint8_t* out_s) {
+        if (table_idx < 0 || table_idx >= N_TABLES || count <= 0) return true;
+        if (tables[table_idx].try_gather_cached(row_ids, count, out_w, out_s)) return true;
+        prefetch_async(table_idx, row_ids, count, out_w, out_s);
+        return false;
     }
 
     void prefetch_async(int table_idx, const int64_t* row_ids, int count, uint8_t* out_w, uint8_t* out_s) {
