@@ -152,16 +152,18 @@ public:
     std::atomic<bool> stop_flag{false};
     std::thread worker;
 
-    // 0-ULP Bit-Exact Multi-Checkpoint Tail-Edit LRU Prefix Cache
+    // 0-ULP Bit-Exact Multi-Checkpoint Tail-Edit LRU Prefix Cache + Move 37 R8 Zero-Copy Live-Slot Sub-Prefix Tracker
     std::list<PrefixEntry> prefix_lru;
     static constexpr size_t MAX_PREFIX_ENTRIES = (size_t)MAX_PREFIX_SLOTS;
+    std::vector<int32_t> slot_tokens[MAX_SLOTS];
+    int slot_dec_valid_from[MAX_SLOTS] = {};
 
     // Recalibrated M5 Ultra Wave R6 measured DSpark EMA timings (ms)
     double t_ver_ema[7] = {0.0, 21.2, 26.2, 29.8, 33.4, 36.9, 40.6};
     double t_drf_ema = 2.6;
-    // Move 37 HETERO_BATCH concave per-B_tot (1..64) verification latency curve (ms)
-    double t_ver_bt_ema[65] = {};
-    double t_drf_batch_ema = 4.0;
+    // Move 37 R8 HETERO_BATCH concave per-B_tot (1..128) verification latency curve (ms)
+    double t_ver_bt_ema[MAX_M_VERIFY + 1] = {};
+    double t_drf_batch_ema = 4.5;
 
     // Telemetry
     std::atomic<uint64_t> total_cycles{0};
@@ -172,13 +174,14 @@ public:
 
     NativeScheduler(Engine& e, std::string mid, double rs)
         : eng(e), model_id(std::move(mid)), ready_s(rs) {
-        // Initialize concave Zipfian/coupon-collector MoE verify latency table (ms)
-        // Recalibrated for R7 8 KiB Split-K BM=64 BN=32 dense kernels (-16ms in M=33..64!)
+        // Initialize concave coupon-collector MoE verify latency table (ms) for M_tot = 1..128
+        // Calibrated to Wave 1 M5 Ultra 80C measurements (189.6ms@64, 242.4ms@96, 306.8ms@128 + dense/head!)
         t_ver_bt_ema[0] = 0.0;
-        for (int b = 1; b <= 64; ++b) {
+        for (int b = 1; b <= MAX_M_VERIFY; ++b) {
             double exp_e = 384.0 * (1.0 - std::pow(378.0 / 384.0, (double)b));
-            double dense_adj = (b > 32) ? 0.72 : 0.80;
-            t_ver_bt_ema[b] = 15.5 + dense_adj * exp_e;
+            double dense_adj = (b > 64) ? 0.88 : ((b > 32) ? 0.72 : 0.80);
+            double dense_base = (b > 64) ? (28.0 + 0.12 * (b - 64)) : 15.5;
+            t_ver_bt_ema[b] = dense_base + dense_adj * exp_e;
         }
         worker = std::thread([this]() { run_loop(); });
     }
@@ -204,23 +207,23 @@ public:
         pend_cv.notify_one();
     }
 
-    // Move 37 8-Gram Prompt-Lookup Hybrid (PLD): strictly lossless greedy draft proposal!
-    // Scans prompt_ids + gen_ids (up to 32K lookback) for exact 8-gram suffix match (requires total>=64, k>=3); tile-0 capped <= 5!
+    // Move 37 R8 Escalating N-Gram Prompt-Lookup Hybrid (PLD) with Edit-Boundary >=10-Gram Cooldown Bypass!
+    // Scans prompt_ids + gen_ids (up to 32K lookback) for exact min_ng-gram suffix match; strictly lossless greedy!
     static int try_prompt_lookup_r5(const std::vector<int32_t>& prompt_ids,
                                     const std::vector<int32_t>& gen_ids,
-                                    int max_k, int32_t* out_toks) {
+                                    int max_k, int32_t* out_toks, int min_ng = 8) {
         if (max_k < 3) return 0;
         const size_t np = prompt_ids.size();
         const size_t ng_gen = gen_ids.size();
         const size_t total = np + ng_gen;
-        if (total < 64u) return 0;
+        if (total < 64u || total <= (size_t)min_ng + 2u) return 0;
         auto tok_at = [&](size_t idx) -> int32_t {
             return (idx < np) ? prompt_ids[idx] : gen_ids[idx - np];
         };
         const int32_t last0 = tok_at(total - 1u);
         const int32_t last1 = tok_at(total - 2u);
         const size_t min_pos_base = (total > 32768u) ? (total - 32768u) : 0u;
-        constexpr int ng = 8;
+        const int ng = std::max(6, min_ng);
         const size_t lo = std::max(min_pos_base, (size_t)(ng - 1));
         for (size_t pos = total - 2u; pos >= lo; --pos) {
             if (tok_at(pos) == last0 && tok_at(pos - 1u) == last1) {
@@ -323,21 +326,103 @@ public:
         }
     }
 
-    void prefill_req(std::shared_ptr<GenRequest>& req, int slot) {
+    // Move 37 R8: Zero-Copy Live-Slot Exact Sub-Prefix Match (0 GPU blits, arbitrary even edit offset!)
+    bool find_live_slot_subprefix(const std::vector<int32_t>& prompt_ids, int need_seq,
+                                  const std::vector<int>& free_slots,
+                                  int& out_slot_idx_in_free, int& out_match_len, bool& out_enc_only) const {
+        out_slot_idx_in_free = -1;
+        out_match_len = 0;
+        out_enc_only = false;
+        const int n = (int)prompt_ids.size();
+        if (n < 64) return false;
+        for (size_t fi = 0; fi < free_slots.size(); ++fi) {
+            int s = free_slots[fi];
+            if (s < 0 || s >= MAX_SLOTS || !eng.slots[s].allocated) continue;
+            const auto& sl = eng.slots[s];
+            if (need_seq > sl.max_seq) continue;
+            const auto& stoks = slot_tokens[s];
+            if (stoks.size() < 64 || sl.pos < 64) continue;
+            int lim = std::min({(int)stoks.size(), sl.pos, n - 1});
+            int m = 0;
+            while (m < lim && stoks[(size_t)m] == prompt_ids[(size_t)m]) ++m;
+            int m_even = m & ~1;
+            if (m_even < 64) continue;
+            // Ring buffer integrity check: [m_even - 128 .. m_even - 1] must still be live in sl.kv_win!
+            if ((sl.pos - m_even) > (sl.win_cap - SWA_WIN)) continue;
+            bool enc_only = false;
+            if (m_even >= slot_dec_valid_from[s] && (n - m_even) >= 1) {
+                // All 40 layers are 100% 0-ULP live in sl.kv_win[0..39] + sl.kv_comp!
+                // If rem < SWA_WIN and we rolled back past the end of prompt, prefer enc_only only when rem >= SWA_WIN;
+                // for rem < SWA_WIN with m_even >= slot_dec_valid_from[s], target L0..39 is 0-ULP exact!
+                enc_only = false;
+            } else if ((n - m_even) >= SWA_WIN) {
+                enc_only = true;
+            } else {
+                // Roll back to n - SWA_WIN (even) if still inside ring buffer so CED tail=128 refills L21..39 0-ULP!
+                int cand = (n - SWA_WIN) & ~1;
+                if (cand >= 64 && cand <= m_even && (sl.pos - cand) <= (sl.win_cap - SWA_WIN)) {
+                    m_even = cand;
+                    enc_only = true;
+                } else {
+                    continue;
+                }
+            }
+            if (m_even > out_match_len) {
+                out_match_len = m_even;
+                out_slot_idx_in_free = (int)fi;
+                out_enc_only = enc_only;
+            }
+        }
+        return out_slot_idx_in_free >= 0;
+    }
+
+    int pop_eligible_slot(std::vector<int>& free_slots, int need_seq, int prompt_len) const {
+        bool need_eager = (need_seq > MAX_SEQ_LAZY) || (prompt_len > (WIN_CAP_LAZY - SWA_WIN));
+        // Always prefer eager slots (0..3) first so single/low-concurrency keeps cold RSS flat!
+        int best_fi = -1;
+        for (size_t i = 0; i < free_slots.size(); ++i) {
+            int s = free_slots[i];
+            if (need_eager && s >= EAGER_SLOTS) continue;
+            if (best_fi < 0 || s < free_slots[(size_t)best_fi]) best_fi = (int)i;
+        }
+        if (best_fi < 0) return -1;
+        int slot = free_slots[(size_t)best_fi];
+        free_slots.erase(free_slots.begin() + best_fi);
+        return slot;
+    }
+
+    void prefill_req(std::shared_ptr<GenRequest>& req, int slot, int live_match = 0, bool live_enc_only = false) {
         req->slot = slot;
         bool restored_enc_only = false;
-        auto [pidx, cached_len] = find_best_prefix(req->prompt_ids, restored_enc_only);
-        eng.reset_slot(slot);
-        if (pidx >= 0 && cached_len > 0) {
-            if (eng.restore_prefix_gpu(slot, pidx)) {
+        int cached_len = 0;
+        const int n_total = (int)req->prompt_ids.size();
+
+        if (live_match > 0) {
+            int32_t last3[3] = {
+                live_match >= 3 ? req->prompt_ids[(size_t)(live_match - 3)] : -1,
+                live_match >= 2 ? req->prompt_ids[(size_t)(live_match - 2)] : -1,
+                live_match >= 1 ? req->prompt_ids[(size_t)(live_match - 1)] : -1,
+            };
+            if (eng.truncate_slot_for_reuse(slot, live_match, last3, live_enc_only)) {
+                cached_len = live_match;
+                restored_enc_only = live_enc_only;
                 req->cached_tokens = cached_len;
-            } else {
-                cached_len = 0;
-                restored_enc_only = false;
+            }
+        }
+        if (cached_len == 0) {
+            auto [pidx, p_cl] = find_best_prefix(req->prompt_ids, restored_enc_only);
+            eng.reset_slot(slot);
+            if (pidx >= 0 && p_cl > 0) {
+                if (eng.restore_prefix_gpu(slot, pidx)) {
+                    cached_len = p_cl;
+                    req->cached_tokens = cached_len;
+                } else {
+                    cached_len = 0;
+                    restored_enc_only = false;
+                }
             }
         }
 
-        const int n_total = (int)req->prompt_ids.size();
         const int rem_len = n_total - cached_len;
         const int32_t* rem_ptr = req->prompt_ids.data() + cached_len;
 
@@ -349,6 +434,8 @@ public:
 
         if (!eng.prefill_slot(slot, rem_ptr, rem_len, true, nullptr, use_ced, true, ced_tail_ov, &inv_t,
                               restored_enc_only ? cached_len : 0)) {
+            slot_tokens[slot].clear();
+            slot_dec_valid_from[slot] = 0;
             req->push_event({true, "prefill_slot failed", 0, 0, 0});
             req->prev_keep = -1;
             return;
@@ -356,6 +443,8 @@ public:
         int32_t tok0 = eng.sample_row_exact(0, req->temperature, req->top_p, req->top_k, req->rng_state);
         int tail_start = eng.last_prefill_tail_start;
         int tail_rows  = eng.last_prefill_tail_rows;
+        slot_tokens[slot] = req->prompt_ids;
+        slot_dec_valid_from[slot] = (cached_len == 0 || restored_enc_only) ? tail_start : std::min(slot_dec_valid_from[slot], tail_start);
 
         // Emit tok0 IMMEDIATELY BEFORE saving checkpoints or appending DSpark (minimum TTFT!)
         req->gen_ids.push_back(tok0);
@@ -380,12 +469,13 @@ public:
         }
 
         // Save 0-ULP even-aligned encoder-only tail-edit checkpoints (for fast <1s 128K tail edits!)
-        // Only save checkpoints strictly inside the live kv_win[0..20] ring buffer (within WIN_CAP - 128 of n_total)!
+        // Only save checkpoints strictly inside the live kv_win[0..20] ring buffer (within sl.win_cap - 128 of n_total)!
         if (cached_len == 0 && n_total >= 512) {
             const int offsets[] = {256, 512, 1024, 2048, 4096};
+            int slot_ring = eng.slots[slot].win_cap - SWA_WIN;
             for (int off : offsets) {
                 int cp = (n_total - off) & ~1;
-                if (cp >= 256 && cp < cut_exact && (n_total - cp) <= (WIN_CAP - SWA_WIN)) {
+                if (cp >= 256 && cp < cut_exact && (n_total - cp) <= slot_ring) {
                     save_prefix_at(slot, cp, req->prompt_ids, true);
                 }
             }
@@ -403,6 +493,7 @@ public:
             req->prev_keep = -1;
             return;
         }
+        slot_tokens[slot].push_back(tok0);
         int32_t tok1 = eng.sample_row_exact(0, req->temperature, req->top_p, req->top_k, req->rng_state);
         req->gen_ids.push_back(tok1);
         total_emitted.fetch_add(1, std::memory_order_relaxed);
@@ -466,6 +557,8 @@ public:
 
         for (int i = 0; i < n_b; ++i) {
             auto& r = reqs[(size_t)i];
+            slot_tokens[slot_ids[i]] = r->prompt_ids;
+            slot_dec_valid_from[slot_ids[i]] = 0;
             int32_t tok0 = eng.sample_row_exact(i, r->temperature, r->top_p, r->top_k, r->rng_state);
             r->gen_ids.push_back(tok0);
             total_emitted.fetch_add(1, std::memory_order_relaxed);
@@ -506,6 +599,7 @@ public:
         }
         for (int k = 0; k < n_alive; ++k) {
             auto& r = reqs[(size_t)alive_idx[k]];
+            slot_tokens[p_slots[k]].push_back(tok0_arr[k]);
             int32_t tok1 = eng.sample_row_exact(k, r->temperature, r->top_p, r->top_k, r->rng_state);
             r->gen_ids.push_back(tok1);
             total_emitted.fetch_add(1, std::memory_order_relaxed);
@@ -570,6 +664,10 @@ public:
                     if (e.pidx >= 0) eng.free_prefix_gpu(e.pidx);
                 }
                 prefix_lru.clear();
+                for (int s = 0; s < MAX_SLOTS; ++s) {
+                    slot_tokens[s].clear();
+                    slot_dec_valid_from[s] = 0;
+                }
             }
             // 1. Admit pending requests if slots are free (with concurrent short-prompt batch prefill!)
             if (!free_slots.empty()) {
@@ -606,7 +704,7 @@ public:
                         auto [pidx, cl] = find_best_prefix(r->prompt_ids, enc_only);
                         int rem = (int)r->prompt_ids.size() - ((!enc_only && pidx >= 0) ? cl : 0);
                         if (!enc_only && (int)r->prompt_ids.size() <= 512 && rem >= 1 && rem <= 128 &&
-                            (short_sum + rem) <= 1024 && !r->no_dspark) {
+                            (short_sum + rem) <= 1536 && !r->no_dspark) {
                             short_sum += rem;
                             short_reqs.push_back(std::move(r));
                         } else {
@@ -617,17 +715,50 @@ public:
                         std::vector<int> slots_b;
                         slots_b.reserve(short_reqs.size());
                         for (size_t i = 0; i < short_reqs.size(); ++i) {
-                            slots_b.push_back(free_slots.front());
-                            free_slots.erase(free_slots.begin());
+                            int need = (int)short_reqs[i]->prompt_ids.size() + short_reqs[i]->max_tokens + 64;
+                            int s = pop_eligible_slot(free_slots, need, (int)short_reqs[i]->prompt_ids.size());
+                            if (s < 0) break;
+                            slots_b.push_back(s);
                         }
-                        prefill_batch(short_reqs, slots_b, active, free_slots);
+                        if (slots_b.size() < short_reqs.size()) {
+                            // Re-queue any unslotted requests cleanly
+                            std::lock_guard<std::mutex> lk(pend_mtx);
+                            for (size_t i = slots_b.size(); i < short_reqs.size(); ++i) {
+                                pending.push_front(std::move(short_reqs[i]));
+                            }
+                            short_reqs.resize(slots_b.size());
+                        }
+                        if (short_reqs.size() >= 2) {
+                            prefill_batch(short_reqs, slots_b, active, free_slots);
+                        } else if (short_reqs.size() == 1) {
+                            free_slots.push_back(slots_b[0]);
+                            other_reqs.insert(other_reqs.begin(), std::move(short_reqs[0]));
+                        }
                     } else if (short_reqs.size() == 1) {
                         other_reqs.insert(other_reqs.begin(), std::move(short_reqs[0]));
                     }
                     for (auto& r : other_reqs) {
-                        int slot = free_slots.front();
-                        free_slots.erase(free_slots.begin());
-                        prefill_req(r, slot);
+                        int need = (int)r->prompt_ids.size() + r->max_tokens + 64;
+                        int live_fi = -1, live_m = 0;
+                        bool live_enc = false;
+                        bool has_live = find_live_slot_subprefix(r->prompt_ids, need, free_slots, live_fi, live_m, live_enc);
+                        bool pool_enc = false;
+                        auto [pidx, pool_m] = find_best_prefix(r->prompt_ids, pool_enc);
+                        // Prefer zero-copy live-slot sub-prefix whenever it matches >= prefix_pool (0 GPU blits!)
+                        int slot = -1;
+                        if (has_live && live_m >= pool_m) {
+                            slot = free_slots[(size_t)live_fi];
+                            free_slots.erase(free_slots.begin() + live_fi);
+                            prefill_req(r, slot, live_m, live_enc);
+                        } else {
+                            slot = pop_eligible_slot(free_slots, need, (int)r->prompt_ids.size());
+                            if (slot < 0) {
+                                std::lock_guard<std::mutex> lk(pend_mtx);
+                                pending.push_front(std::move(r));
+                                continue;
+                            }
+                            prefill_req(r, slot, 0, false);
+                        }
                         if (r->prev_keep == -1) {
                             free_slots.push_back(slot);
                         } else {
@@ -659,6 +790,7 @@ public:
                     float inv_t = (req->temperature > 0.0f) ? (1.0f / std::max(req->temperature, 1e-6f)) : 0.0f;
                     eng.forward_slot(req->slot, &last_tok, 1, true, false, false, false, nullptr,
                                      false, 0, nullptr, 0, 0, &inv_t);
+                    slot_tokens[req->slot].push_back(last_tok);
                     int32_t nxt = eng.sample_row_exact(0, req->temperature, req->top_p, req->top_k, req->rng_state);
                     req->gen_ids.push_back(nxt);
                     total_emitted.fetch_add(1, std::memory_order_relaxed);
@@ -674,19 +806,27 @@ public:
                 }
 
                 int max_b = std::min(5, rem_budget - 1);
-                int32_t prop[32] = {};
+                int32_t prop[64] = {};
                 float conf[8] = {};
                 static bool no_pld = (std::getenv("DS41_NO_PLD") != nullptr);
                 bool used_pld = false;
                 double dt_drf = 0.0;
                 int R = 1;
 
-                if (!no_pld && req->temperature <= 0.0f && req->pld_cooldown == 0) {
-                    static const int pld_ladder[4] = {5, 11, 15, 23};
-                    int pld_cap = std::min(pld_ladder[std::min(req->pld_streak, 3)], rem_budget - 1);
-                    int32_t pld_toks[32] = {};
-                    int k_pld = try_prompt_lookup_r5(req->prompt_ids, req->gen_ids, pld_cap, pld_toks);
-                    if (k_pld >= 2) {
+                // Move 37 R8: Escalating K=7->15->31->63 (R<=64) PLD + Edit-Boundary >=10-Gram Cooldown Bypass!
+                if (!no_pld && req->temperature <= 0.0f) {
+                    static const int pld_ladder[4] = {7, 15, 31, 63};
+                    bool bypassing_cd = (req->pld_cooldown > 0);
+                    int min_ng = bypassing_cd ? 10 : 8;
+                    int ladder_idx = bypassing_cd ? 1 : std::min(req->pld_streak, 3);
+                    int pld_cap = std::min(pld_ladder[ladder_idx], std::min(63, rem_budget - 1));
+                    int32_t pld_toks[64] = {};
+                    int k_pld = try_prompt_lookup_r5(req->prompt_ids, req->gen_ids, pld_cap, pld_toks, min_ng);
+                    if (k_pld >= 3) {
+                        if (bypassing_cd) {
+                            req->pld_cooldown = 0;
+                            req->pld_streak = 1;
+                        }
                         auto td0 = std::chrono::steady_clock::now();
                         // CRITICAL: keep dspark_kv 100% synced before forward_slot overwrites dspark_tap_buf!
                         if (req->prev_keep > 0) {
@@ -712,7 +852,7 @@ public:
                     R = choose_bayes_r(*req, conf, max_b + 1);
                 }
                 float inv_t = (req->temperature > 0.0f) ? (1.0f / std::max(req->temperature, 1e-6f)) : 0.0f;
-                float inv_ts[32];
+                float inv_ts[64];
                 for (int i = 0; i < R; ++i) inv_ts[i] = inv_t;
 
                 auto tv0 = std::chrono::steady_clock::now();
@@ -736,8 +876,8 @@ public:
                 }
                 static bool trace_c1 = (std::getenv("DS41_TRACE_C1") != nullptr);
 
-                int32_t emitted[32];
-                uint8_t acc_flags[32] = {};
+                int32_t emitted[64];
+                uint8_t acc_flags[64] = {};
                 int keep = 0;
                 for (int k = 0; k < R; ++k) {
                     int acc = 0;
@@ -767,6 +907,7 @@ public:
                     }
                     if (keep < R) eng.rollback_slot(req->slot, keep);
                 }
+                for (int i = 0; i < keep; ++i) slot_tokens[req->slot].push_back(prop[i]);
                 req->prev_tap_off = 0;
                 req->prev_keep = keep;
 
@@ -815,8 +956,10 @@ public:
                     }
                 }
 
-                // Dynamic DSpark draft width: B=5 up to c12, B=4 at c13..c16 (fits exact 64-row DSpark buffers!)
-                const int dspark_B = std::min(5, 64 / std::max(1, ns));
+                // Keep c<=16 locked onto the M_tot<=64 Split-K BM=64 + fused 1-TG router sweet spot;
+                // unlock M_tot<=128 coupon-collector regime for c17..c32!
+                const int m_cap = (n_reqs <= 16) ? 64 : MAX_M_VERIFY;
+                const int dspark_B = std::min(5, m_cap / std::max(1, ns));
                 if (ns > 0) {
                     int s_slots[MAX_SLOTS], s_offs[MAX_SLOTS], s_keeps[MAX_SLOTS];
                     int32_t s_anchs[MAX_SLOTS];
@@ -873,7 +1016,7 @@ public:
                 std::stable_sort(cands, cands + n_cands, [](const MargCand& a, const MargCand& b) {
                     return a.gain > b.gain;
                 });
-                int max_add = std::min(n_cands, 64 - m_base);
+                int max_add = std::min(n_cands, m_cap - m_base);
                 double best_rate = e_base / (t_drf_batch_ema + t_ver_bt_ema[m_base]);
                 int best_k = 0;
                 double e_acc = e_base;
@@ -890,7 +1033,7 @@ public:
 
                 int slot_ids[MAX_SLOTS];
                 const int32_t* tok_ptrs[MAX_SLOTS];
-                float inv_ts[64];
+                float inv_ts[MAX_M_VERIFY];
                 int mt = 0;
                 for (int idx = 0; idx < n_reqs; ++idx) {
                     auto& r = active[(size_t)idx];
@@ -911,18 +1054,18 @@ public:
                     active.clear();
                     continue;
                 }
-                if (m_tot >= 2 && m_tot <= 64 && dt_vb < 400.0) {
+                if (m_tot >= 2 && m_tot <= MAX_M_VERIFY && dt_vb < 600.0) {
                     double clamped = std::max(0.65 * t_ver_bt_ema[m_tot], std::min(1.45 * t_ver_bt_ema[m_tot], dt_vb));
                     t_ver_bt_ema[m_tot] = 0.80 * t_ver_bt_ema[m_tot] + 0.20 * clamped;
                     if (m_tot > 2) {
                         double scale = clamped / std::max(1.0, t_ver_bt_ema[m_tot]);
                         t_ver_bt_ema[m_tot - 1] = 0.94 * t_ver_bt_ema[m_tot - 1] + 0.06 * (t_ver_bt_ema[m_tot - 1] * scale);
                     }
-                    if (m_tot < 64) {
+                    if (m_tot < MAX_M_VERIFY) {
                         double scale = clamped / std::max(1.0, t_ver_bt_ema[m_tot]);
                         t_ver_bt_ema[m_tot + 1] = 0.94 * t_ver_bt_ema[m_tot + 1] + 0.06 * (t_ver_bt_ema[m_tot + 1] * scale);
                     }
-                    for (int b = 2; b <= 64; ++b) {
+                    for (int b = 2; b <= MAX_M_VERIFY; ++b) {
                         if (t_ver_bt_ema[b] < t_ver_bt_ema[b - 1] + 0.5) t_ver_bt_ema[b] = t_ver_bt_ema[b - 1] + 0.5;
                     }
                 }
@@ -952,6 +1095,7 @@ public:
                         update_cal(*r, confs_flat + idx * 8, acc_flags, std::min(keep, R - 1));
                         if (keep < R) eng.rollback_slot(r->slot, keep);
                     }
+                    for (int i = 0; i < keep; ++i) slot_tokens[r->slot].push_back(prop[i]);
                     r->prev_tap_off = off;
                     r->prev_keep = keep;
                     off += R;
@@ -1819,9 +1963,8 @@ int main(int argc, char** argv) {
 
     auto t0 = std::chrono::steady_clock::now();
     ByteLevelBPE tok;
-    if (!tok.load(model_dir)) return 1;
-
     if (test_tok_only) {
+        if (!tok.load(model_dir)) return 1;
         // Read JSON test cases from stdin, print encoded token IDs per line as JSON array!
         std::string line;
         while (std::getline(std::cin, line)) {
@@ -1845,8 +1988,13 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // Overlap tokenizer JSON parse + regex compile WITH 287 GiB NVMe weight load!
+    bool tok_ok = false;
+    std::thread tok_thr([&]() { tok_ok = tok.load(model_dir); });
     Engine eng;
-    if (!eng.init(model_dir, metallib)) return 1;
+    bool eng_ok = eng.init(model_dir, metallib);
+    tok_thr.join();
+    if (!tok_ok || !eng_ok) return 1;
     if (!load_engram_meta_bin(engram_bin, eng.engram)) return 1;
 
     if (run_diag) {

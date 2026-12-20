@@ -66,15 +66,28 @@ struct MarkovBatchParams  { uint32_t vocab, step, B, n_reqs; };
 // (Unused Wave R5-1 seg128 params removed — superseded by Wave R5-2c contiguous-half BK=128 NAX!)
 struct MoeW13Bk128Params    { uint32_t N, K; float swiglu_limit; uint32_t _pad; };
 struct SharedW13Bk128Params { uint32_t M, N, K; float swiglu_limit; };
+struct CompStashBatchedParams {
+    uint32_t n_reqs, dim;
+    uint32_t m_off[32], lens[32], has_carry[32];
+    uint64_t carry_kv_addr[32], carry_g_addr[32], dst_kv_addr[32], dst_g_addr[32];
+};
+struct CompCarryBatchedParams {
+    uint32_t n_reqs, dim;
+    uint32_t src_row[32], active[32];
+    uint64_t carry_kv_addr[32], carry_g_addr[32];
+};
 
-static constexpr int MAX_SLOTS    = 16;
-static constexpr int EAGER_SLOTS  = 4; // Slots 0..3 eager (-1.19 GiB cold RSS!); slots 4..15 lazy in kv_arena_!
+static constexpr int MAX_SLOTS    = 32; // Move 37 R8: 4 eager 128K slots + 28 compact 16K lazy slots (~57 MiB/slot -> c32 <= 296 GiB!)
+static constexpr int EAGER_SLOTS  = 4;  // Slots 0..3 eager full 128K; slots 4..31 compact lazy in kv_arena_!
 static constexpr int MAX_PREFIX_SLOTS = 24;
 static constexpr int MAX_CANDS    = 1024;
-static constexpr int MAX_SEQ      = 131072; // Full 128K context!
+static constexpr int MAX_SEQ      = 131072; // Full 128K context on eager slots 0..3!
+static constexpr int MAX_SEQ_LAZY = 16384;  // Compact 16K context on lazy slots 4..31!
 static constexpr int IDX_BATCH    = 256;    // Sub-batch size for >16K indexer scoring (128 MiB max)
 static constexpr int MAX_M        = 8448;   // 8448 (66x128) fits 16.4K cold prefill in 2 balanced chunks instead of 3!
-static constexpr int WIN_CAP      = 8576;   // >= MAX_M + 128!
+static constexpr int WIN_CAP      = 8576;   // >= MAX_M + 128 (eager slots 0..3)!
+static constexpr int WIN_CAP_LAZY = 2048;   // Compact ring cap on lazy slots 4..31 (41.2 MiB vs 172.7 MiB!)
+static constexpr int MAX_M_VERIFY = 128;    // Batched verify / DSpark up to M_tot=128 (c32 R=4 coupon-collector regime!)
 static constexpr int CSA2_BATCH   = 512;   // sub-batch size for attn_partial_buf (~670 MB)
 static constexpr int CED_MID      = 20;    // last KV-source layer (L0..20 = encoder, L21..39 = decoder)
 static constexpr int KV_SRC_COUNT = 4;     // L2, L8, L14, L20
@@ -90,6 +103,8 @@ inline int kv_src_idx(int l) {
 
 struct SlotKV {
     bool allocated = false;
+    int win_cap = WIN_CAP;
+    int max_seq = MAX_SEQ;
     int pos = 0;
     int comp_len[KV_SRC_COUNT] = {0, 0, 0, 0};
     int64_t engram_hist[3] = {-1, -1, -1};
@@ -310,6 +325,8 @@ public:
     MMPipeline *p_mxfp8_nax_sk_bm64 = nullptr, *p_woa_nax_sk_bm64 = nullptr;
     MMPipeline *p_moe_build_bkt8 = nullptr;
     MMPipeline *p_moe_w13_r7[8] = {}, *p_moe_w2_r7[8] = {};
+    // Move 37 Round 8 zero-blit batched compressor kernels
+    MMPipeline *p_comp_stash_batched_r8 = nullptr, *p_comp_carry_batched_r8 = nullptr;
 
     MMArgTable* at = nullptr;
     bool debug_norms = false;
@@ -359,6 +376,7 @@ public:
         dp(p_mxfp8_nax_sk_bm64); dp(p_woa_nax_sk_bm64);
         dp(p_moe_build_bkt8);
         for (int b = 0; b < 8; ++b) { dp(p_moe_w13_r7[b]); dp(p_moe_w2_r7[b]); }
+        dp(p_comp_stash_batched_r8); dp(p_comp_carry_batched_r8);
         prefix_arena.reset();
         kv_arena_.reset();
         runtime_arena.reset();
@@ -413,20 +431,173 @@ public:
                info.device_name, info.memory_size / 1073741824.0,
                info.max_recommended_working_set_size / 1073741824.0, info.supports_metal4);
 
+        // Move 37 R8: Overlap Engram open + YaRN RoPE tables + 4-thread parallel PSO creation WITH W.load()!
+        struct PsoSpec { MMPipeline** dst; std::string name; };
+        std::vector<PsoSpec> pso_specs;
+        pso_specs.reserve(160);
+        auto add_pso = [&](MMPipeline*& dst, std::string name) { pso_specs.push_back({&dst, std::move(name)}); };
+        add_pso(p_embed_hc, "ds41_embed_hc");
+        add_pso(p_hc_mixes_part, "ds41_hc_mixes_part");
+        add_pso(p_hc_mixes_fin, "ds41_hc_mixes_finish");
+        add_pso(p_hc_pre_norm, "ds41_hc_pre_norm_quant");
+        add_pso(p_rmsnorm, "ds41_rmsnorm");
+        add_pso(p_capture_tap, "ds41_capture_dspark_tap");
+        add_pso(p_act_quant_fp8, "ds41_act_quant_fp8");
+        add_pso(p_hc_post, "ds41_hc_post");
+        add_pso(p_hc_pre_only, "ds41_hc_pre_only");
+        add_pso(p_eng_unpack, "ds41_engram_unpack_quant");
+        add_pso(p_eng_gate, "ds41_engram_gate_add");
+        for (int b = 0; b < 8; ++b) {
+            char nb[64];
+            snprintf(nb, sizeof(nb), "ds41_mxfp8_gemv_b%d", b + 1);              add_pso(p_mxfp8_gemv[b], nb);
+            snprintf(nb, sizeof(nb), "ds41_woa_mxfp8_gemv_quant_b%d", b + 1);    add_pso(p_woa_gemv[b], nb);
+            snprintf(nb, sizeof(nb), "ds41_shared_w13_swiglu_quant_b%d", b + 1); add_pso(p_shared_w13[b], nb);
+            snprintf(nb, sizeof(nb), "ds41_bf16_gemv_b%d", b + 1);               add_pso(p_bf16_gemv[b], nb);
+            snprintf(nb, sizeof(nb), "ds41_bf16_gemv_1r_b%d", b + 1);            add_pso(p_bf16_gemv_1r[b], nb);
+            snprintf(nb, sizeof(nb), "ds41_q4_g64_gemv_b%d", b + 1);             add_pso(p_q4_gemv[b], nb);
+        }
+        add_pso(p_qkv_prep, "ds41_qkv_norm_rope_pack");
+        add_pso(p_rope_q, "ds41_rope_q");
+        add_pso(p_comp_pool, "ds41_compressor_pool_pack");
+        add_pso(p_idx_k_pack, "ds41_indexer_k_norm_rope_pack");
+        add_pso(p_idx_score, "ds41_indexer_score");
+        add_pso(p_idx_topk, "ds41_indexer_topk");
+        add_pso(p_csa2_splitk, "ds41_csa2_splitk");
+        add_pso(p_csa2_pre_nax, "ds41_csa2_prefill_nax");
+        add_pso(p_csa2_merge, "ds41_csa2_merge_invrope_quant");
+        add_pso(p_moe_gate_sc, "ds41_moe_gate_scores");
+        add_pso(p_moe_gate_tk, "ds41_moe_gate_topk");
+        add_pso(p_moe_gate_tk_grp, "ds41_moe_gate_topk_group");
+        add_pso(p_moe_group, "ds41_moe_group_routes");
+        add_pso(p_moe_w13_c, "ds41_moe_w13_coalesced");
+        add_pso(p_moe_w2_c, "ds41_moe_w2_coalesced");
+        add_pso(p_moe_combine, "ds41_moe_combine_hc_post");
+        add_pso(p_moe_combine_sorted, "ds41_moe_combine_hc_post_sorted");
+        add_pso(p_dspark_kv_app, "ds41_dspark_kv_append");
+        add_pso(p_dspark_attn, "ds41_dspark_attn");
+        add_pso(p_mk_step, "ds41_markov_q8_step");
+        add_pso(p_mk_argmax, "ds41_markov_argmax_final");
+        add_pso(p_conf_head, "ds41_confidence_head");
+        add_pso(p_mxfp8_nax, "ds41_mxfp8_gemm_nax");
+        add_pso(p_mxfp8_nax_32, "ds41_mxfp8_gemm_nax_bm32");
+        add_pso(p_mxfp8_nax_128, "ds41_mxfp8_gemm_nax_128x128");
+        add_pso(p_mxfp8_nax_db, "ds41_mxfp8_nax_db");
+        add_pso(p_woa_nax, "ds41_woa_mxfp8_gemm_nax");
+        add_pso(p_woa_nax_32, "ds41_woa_mxfp8_gemm_nax_bm32");
+        add_pso(p_woa_nax_128, "ds41_woa_mxfp8_gemm_nax_128x128");
+        add_pso(p_woa_nax_db, "ds41_woa_nax_db");
+        add_pso(p_swiglu_pre, "ds41_swiglu_quant_prefill");
+        add_pso(p_moe_build_blk, "ds41_moe_build_prefill_blocks");
+        add_pso(p_moe_gather_h, "ds41_moe_gather_x_half");
+        add_pso(p_swiglu_sorted_h, "ds41_swiglu_quant_sorted_h");
+        add_pso(p_moe_sg_nax_16, "ds41_moe_mxfp4_sg_nax_bm16");
+        add_pso(p_moe_sg_nax_32, "ds41_moe_mxfp4_sg_nax_bm32");
+        add_pso(p_moe_sg_nax_64, "ds41_moe_mxfp4_sg_nax_bm64");
+        add_pso(p_moe_sg_nax_128, "ds41_moe_mxfp4_sg_nax_bm128");
+        add_pso(p_moe_nax_8sg_128, "ds41_moe_mxfp4_nax_8sg_bm128");
+        add_pso(p_moe_bn128_16, "ds41_moe_mxfp4_nax_bn128_bm16");
+        add_pso(p_moe_bn128_32, "ds41_moe_mxfp4_nax_bn128_bm32");
+        add_pso(p_moe_bn128_64, "ds41_moe_mxfp4_nax_bn128_bm64");
+        add_pso(p_moe_bn128_128, "ds41_moe_mxfp4_nax_bn128_bm128");
+        add_pso(p_moe_w13_b1, "ds41_moe_w13_b1");
+        add_pso(p_moe_w2_b1, "ds41_moe_w2_b1");
+        add_pso(p_hc_mix_nax_fused, "ds41_hc_mix_nax_fused");
+        add_pso(p_bf16_nax, "ds41_bf16_gemm_nax");
+        add_pso(p_lg_argmax_part, "ds41_logits_argmax_part");
+        add_pso(p_lg_argmax_fin, "ds41_logits_argmax_fin");
+        add_pso(p_lg_filter_cands, "ds41_filter_top_candidates_f32");
+        add_pso(p_hc_mixes_part_tiled, "ds41_hc_mixes_part_tiled");
+        add_pso(p_moe_gate_tk_raw, "ds41_moe_gate_topk_from_raw");
+        add_pso(p_csa2_direct, "ds41_csa2_direct");
+        add_pso(p_csa2_dec_1pass, "ds41_csa2_dec_1pass");
+        add_pso(p_csa2_flash_nax, "ds41_csa2_flash_nax");
+        add_pso(p_deq_kv_win, "ds41_dequant_kv_win_bf16");
+        add_pso(p_deq_kv_comp, "ds41_dequant_kv_comp_bf16");
+        add_pso(p_idx_score_nax, "ds41_indexer_score_nax");
+        add_pso(p_moe_build_bkt, "ds41_moe_build_blocks_bucketed");
+        add_pso(p_moe_group_wide, "ds41_moe_group_routes_wide");
+        add_pso(p_moe_nax_db_32, "ds41_moe_mxfp4_nax_db_bm32");
+        add_pso(p_moe_nax_db_64, "ds41_moe_mxfp4_nax_db_bm64");
+        add_pso(p_moe_nax_db_128, "ds41_moe_mxfp4_nax_db_bm128");
+        add_pso(p_hc_mixes_part_b4, "ds41_hc_mixes_part_b4");
+        add_pso(p_bf16_nax_32, "ds41_bf16_gemm_nax_bm32");
+        add_pso(p_mxfp8_nax_sk, "ds41_mxfp8_nax_sk");
+        add_pso(p_woa_nax_sk, "ds41_woa_nax_sk");
+        add_pso(p_splitk_reduce, "ds41_splitk_reduce_bf16");
+        add_pso(p_moe_gate_sc_batched, "ds41_moe_gate_scores_batched");
+        add_pso(p_mk_step_batch, "ds41_markov_q8_step_batch");
+        add_pso(p_mk_argmax_batch, "ds41_markov_argmax_final_batch");
+        add_pso(p_bf16_to_half, "ds41_bf16_to_half");
+        add_pso(p_mxfp8_nax_h, "ds41_mxfp8_gemm_nax_h");
+        add_pso(p_woa_nax_h, "ds41_woa_mxfp8_gemm_nax_h");
+        add_pso(p_mxfp8_nax_64, "ds41_mxfp8_gemm_nax_bm64");
+        add_pso(p_woa_nax_64, "ds41_woa_mxfp8_gemm_nax_bm64");
+        add_pso(p_csa2_flash_nax_h64, "ds41_csa2_flash_nax_h64");
+        add_pso(p_moe_w13_bk128_16, "ds41_moe_w13_nax_bk128_bm16");
+        add_pso(p_moe_w13_bk128_32, "ds41_moe_w13_nax_bk128_bm32");
+        add_pso(p_moe_w13_bk128_64, "ds41_moe_w13_nax_bk128_bm64");
+        add_pso(p_moe_w13_bk128_128, "ds41_moe_w13_nax_bk128_bm128");
+        add_pso(p_moe_w2_bk128_16, "ds41_moe_w2_nax_bk128_bm16");
+        add_pso(p_moe_w2_bk128_32, "ds41_moe_w2_nax_bk128_bm32");
+        add_pso(p_moe_w2_bk128_64, "ds41_moe_w2_nax_bk128_bm64");
+        add_pso(p_moe_w2_bk128_128, "ds41_moe_w2_nax_bk128_bm128");
+        add_pso(p_mxfp8_nax_bk128, "ds41_mxfp8_nax_bk128");
+        add_pso(p_woa_nax_bk128_quant, "ds41_woa_nax_bk128_quant");
+        add_pso(p_shared_w13_nax_bk128, "ds41_shared_w13_nax_bk128");
+        add_pso(p_bf16_nax_bn32, "ds41_bf16_gemm_nax_bn32");
+        add_pso(p_csa2_flash_r6_pipe, "ds41_csa2_flash_r6_pipe");
+        add_pso(p_moe_gather_h_r6, "ds41_moe_gather_x_half_r6");
+        add_pso(p_moe_combine_sorted_r6, "ds41_moe_combine_sorted_r6");
+        add_pso(p_deq_idx_k, "ds41_dequant_idx_k_bf16");
+        add_pso(p_idx_score_nax_direct, "ds41_indexer_score_nax_direct");
+        add_pso(p_mxfp8_nax_sk_bm64, "ds41_mxfp8_nax_sk_bm64");
+        add_pso(p_woa_nax_sk_bm64, "ds41_woa_nax_sk_bm64");
+        add_pso(p_moe_build_bkt8, "ds41_moe_build_blocks_bkt8");
+        static const int bkt8_bms[8] = {16, 32, 48, 64, 80, 96, 112, 128};
+        for (int b = 0; b < 8; ++b) {
+            char nb13[64], nb2[64];
+            snprintf(nb13, sizeof(nb13), "ds41_moe_w13_r7_nl_bm%d", bkt8_bms[b]);
+            snprintf(nb2,  sizeof(nb2),  "ds41_moe_w2_r7_nl_bm%d",  bkt8_bms[b]);
+            add_pso(p_moe_w13_r7[b], nb13);
+            add_pso(p_moe_w2_r7[b], nb2);
+        }
+        add_pso(p_comp_stash_batched_r8, "ds41_comp_stash_batched_r8");
+        add_pso(p_comp_carry_batched_r8, "ds41_comp_carry_batched_r8");
+
+        std::atomic<size_t> pso_idx{0};
+        std::atomic<bool> pso_failed{false};
+        std::thread pso_threads[4];
+        for (int t = 0; t < 4; ++t) {
+            pso_threads[t] = std::thread([&]() {
+                while (true) {
+                    size_t i = pso_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= pso_specs.size()) break;
+                    MMPipeline* p = mm_pipeline_create(ctx, pso_specs[i].name.c_str());
+                    if (!p) {
+                        fprintf(stderr, "[engine] FAILED to create pipeline: %s\n", pso_specs[i].name.c_str());
+                        pso_failed.store(true, std::memory_order_relaxed);
+                    }
+                    *pso_specs[i].dst = p;
+                }
+            });
+        }
+        bool engram_ok = false;
+        std::thread engram_rope_thr([&]() {
+            engram_ok = engram.open_tables(model_dir);
+            build_rope_tables(MAX_SEQ, 10000.0,  0,     1.0,  32.0, 1.0, cos_local_host, sin_local_host);
+            build_rope_tables(MAX_SEQ, 160000.0, 65536, 16.0, 32.0, 1.0, cos_comp_host,  sin_comp_host);
+        });
+
         // Single 16 GiB-slab pinned weight arena (exact total_hint avoids unused tail slab slack!)
         weight_arena = std::make_unique<ergo::MetalArena>(ctx, 16ull << 30, 286ull << 30, false, false);
-        if (!W.load(model_dir, *weight_arena)) return false;
+        bool weights_ok = W.load(model_dir, *weight_arena);
+        for (int t = 0; t < 4; ++t) pso_threads[t].join();
+        engram_rope_thr.join();
+        if (!weights_ok || !engram_ok || pso_failed.load()) return false;
 
-        // Open mmap Engram tables (L1 & L14, 189 GiB on disk, zero-copy mmap!)
-        if (!engram.open_tables(model_dir)) return false;
-
-        // Runtime arena (4 eager slots + MAX_M=8448 scratch ~7.3 GiB; slots 4..15 lazy in kv_arena_!)
+        // Runtime arena (4 eager 128K slots + MAX_M=8448 + MAX_M_VERIFY=128 scratch ~7.48 GiB fits in 7.75 GiB slab!)
         runtime_arena = std::make_unique<ergo::MetalArena>(ctx, 7936ull << 20, 7936ull << 20, false, false);
         auto& ra = *runtime_arena;
-
-        // Precompute exact YaRN RoPE tables
-        build_rope_tables(MAX_SEQ, 10000.0,  0,     1.0,  32.0, 1.0, cos_local_host, sin_local_host);
-        build_rope_tables(MAX_SEQ, 160000.0, 65536, 16.0, 32.0, 1.0, cos_comp_host,  sin_comp_host);
 
         size_t rope_bytes = (size_t)MAX_SEQ * 32 * sizeof(float);
         cos_local_gpu = ra.alloc(rope_bytes); sin_local_gpu = ra.alloc(rope_bytes);
@@ -436,9 +607,9 @@ public:
         std::memcpy(cos_comp_gpu.cpu_ptr,  cos_comp_host.data(),  rope_bytes);
         std::memcpy(sin_comp_gpu.cpu_ptr,  sin_comp_host.data(),  rope_bytes);
 
-        // Allocate eager KV caches for slots 0..EAGER_SLOTS-1 (slots 4..15 allocated lazily in kv_arena_!)
+        // Allocate eager 128K KV caches for slots 0..EAGER_SLOTS-1 (slots 4..31 compact lazy in kv_arena_!)
         for (int s = 0; s < EAGER_SLOTS; ++s) {
-            alloc_slot_from_arena(s, ra);
+            alloc_slot_from_arena(s, ra, WIN_CAP, MAX_SEQ);
         }
 
         // Allocate scratch buffers
@@ -466,7 +637,7 @@ public:
         dspark_tap_buf= ra.alloc((size_t)MAX_M * 3u * H_DIM * 2u);
         dspark_tap_q  = ra.alloc((size_t)MAX_M * 3u * H_DIM * 2u);
         final_h_buf   = ra.alloc((size_t)MAX_M * H_DIM * 2u);
-        logits_buf    = ra.alloc(64ull * VOCAB_SIZE * 4u);
+        logits_buf    = ra.alloc((size_t)MAX_M_VERIFY * VOCAB_SIZE * 4u);
 
         for (int t = 0; t < 3; ++t) {
             eng_raw_w[t] = ra.alloc((size_t)MAX_M * 24u * 256u);
@@ -479,9 +650,9 @@ public:
         kvi_buf       = ra.alloc((size_t)MAX_M * HEAD_DIM * 2u);
         qr_q_buf      = ra.alloc((size_t)MAX_M * Q_LORA_RANK * 2u);
         q_buf         = ra.alloc((size_t)MAX_M * N_HEADS * HEAD_DIM * 2u);
-        attn_partial_buf = ra.alloc(64ull * N_HEADS * 10u * 514u * 4u); // R-invariant Split-K CSA2 up to M_tot=64 (80 MB)
+        attn_partial_buf = ra.alloc((size_t)MAX_M_VERIFY * N_HEADS * 10u * 514u * 4u); // R-invariant Split-K CSA2 up to M_tot=128
         attn_out_q    = ra.alloc((size_t)MAX_M * N_HEADS * HEAD_DIM * 2u);
-        woa_out       = ra.alloc(64ull * O_TOTAL * 2u); // M>64 fused into ds41_woa_nax_bk128_quant (-131 MiB!)
+        woa_out       = ra.alloc((size_t)MAX_M_VERIFY * O_TOTAL * 2u);
         woa_out_q     = ra.alloc((size_t)MAX_M * O_TOTAL * 2u);
         wob_out       = ra.alloc((size_t)MAX_M * H_DIM * 2u);
         kv_win_bf16   = ra.alloc((size_t)WIN_CAP * HEAD_DIM * 2u);
@@ -501,7 +672,7 @@ public:
         topk_ids_buf  = ra.alloc((size_t)MAX_M * TOP_K * 4u);
         topk_w_buf    = ra.alloc((size_t)MAX_M * TOP_K * 4u);
         shared_inter_buf = ra.alloc((size_t)MAX_M * MOE_INTER * 2u);
-        shared_up_buf = ra.alloc(64ull * MOE_INTER * 2u); // M>64 fused into ds41_shared_w13_nax_bk128 (-37 MiB!)
+        shared_up_buf = ra.alloc((size_t)MAX_M_VERIFY * MOE_INTER * 2u);
         shared_out_buf= ra.alloc((size_t)MAX_M * H_DIM * 2u);
         moe_x_sorted_h= ra.alloc(((size_t)MAX_M * TOP_K + 128u) * H_DIM * 2u);
         moe_gate_buf  = ra.alloc(256u); // obsolete: M>64 fused into ds41_moe_w13_nax_bk128 (-227 MiB!)
@@ -521,24 +692,24 @@ public:
 
         dspark_main_x  = ra.alloc((size_t)MAX_M * H_DIM * 2u);
         dspark_main_xq = ra.alloc((size_t)MAX_M * H_DIM * 2u);
-        dspark_draft_kv= ra.alloc(64u * HEAD_DIM * 2u);
-        dspark_h_final = ra.alloc(64u * H_DIM * 2u);
-        dspark_h_norm  = ra.alloc(64u * H_DIM * 2u);
-        dspark_prop_buf= ra.alloc(256u * 4u);
-        dspark_conf_buf= ra.alloc(256u * 4u);
-        mk_part_max    = ra.alloc(16u * 512u * 4u);
-        mk_part_idx    = ra.alloc(16u * 512u * 4u);
+        dspark_draft_kv= ra.alloc((size_t)MAX_M_VERIFY * HEAD_DIM * 2u);
+        dspark_h_final = ra.alloc((size_t)MAX_M_VERIFY * H_DIM * 2u);
+        dspark_h_norm  = ra.alloc((size_t)MAX_M_VERIFY * H_DIM * 2u);
+        dspark_prop_buf= ra.alloc((size_t)MAX_SLOTS * 16u * 4u);
+        dspark_conf_buf= ra.alloc((size_t)MAX_SLOTS * 16u * 4u);
+        mk_part_max    = ra.alloc((size_t)MAX_SLOTS * 512u * 4u);
+        mk_part_idx    = ra.alloc((size_t)MAX_SLOTS * 512u * 4u);
         sk_part_buf[0] = ra.alloc(8ull * 32u * 8192u * 4u);
         sk_part_buf[1] = ra.alloc(8ull * 32u * 8192u * 4u);
 
-        lg_inv_t_buf    = ra.alloc(64u * 4u);
-        lg_part_val_buf = ra.alloc(64u * 16u * 4u);
-        lg_part_idx_buf = ra.alloc(64u * 16u * 4u);
-        lg_meta_buf     = ra.alloc(64u * 4u * 4u);
-        lg_argmax_buf   = ra.alloc(64u * 4u);
-        lg_cnt_buf      = ra.alloc(64u * 4u);
-        lg_cand_val_buf = ra.alloc(64u * MAX_CANDS * 4u);
-        lg_cand_idx_buf = ra.alloc(64u * MAX_CANDS * 4u);
+        lg_inv_t_buf    = ra.alloc((size_t)MAX_M_VERIFY * 4u);
+        lg_part_val_buf = ra.alloc((size_t)MAX_M_VERIFY * 16u * 4u);
+        lg_part_idx_buf = ra.alloc((size_t)MAX_M_VERIFY * 16u * 4u);
+        lg_meta_buf     = ra.alloc((size_t)MAX_M_VERIFY * 4u * 4u);
+        lg_argmax_buf   = ra.alloc((size_t)MAX_M_VERIFY * 4u);
+        lg_cnt_buf      = ra.alloc((size_t)MAX_M_VERIFY * 4u);
+        lg_cand_val_buf = ra.alloc((size_t)MAX_M_VERIFY * MAX_CANDS * 4u);
+        lg_cand_idx_buf = ra.alloc((size_t)MAX_M_VERIFY * MAX_CANDS * 4u);
 
         printf("[arena] weights: alloc=%.2f GiB / slabs=%.2f GiB (%zu) | runtime: alloc=%.2f GiB / slabs=%.2f GiB (%zu)\n",
                weight_arena->total_allocated_bytes() / 1073741824.0,
@@ -552,140 +723,10 @@ public:
             return false;
         }
 
-        // Create pipelines
+        // Argument table (all pipelines already compiled in parallel with W.load()!)
         at = mm_argtable_create(ctx, 16);
-        auto mk = [&](const char* name) -> MMPipeline* {
-            MMPipeline* p = mm_pipeline_create(ctx, name);
-            if (!p) fprintf(stderr, "[engine] FAILED to create pipeline: %s\n", name);
-            return p;
-        };
-        p_embed_hc      = mk("ds41_embed_hc");
-        p_hc_mixes_part = mk("ds41_hc_mixes_part");
-        p_hc_mixes_fin  = mk("ds41_hc_mixes_finish");
-        p_hc_pre_norm   = mk("ds41_hc_pre_norm_quant");
-        p_rmsnorm       = mk("ds41_rmsnorm");
-        p_capture_tap   = mk("ds41_capture_dspark_tap");
-        p_act_quant_fp8 = mk("ds41_act_quant_fp8");
-        p_hc_post       = mk("ds41_hc_post");
-        p_hc_pre_only   = mk("ds41_hc_pre_only");
-        p_eng_unpack    = mk("ds41_engram_unpack_quant");
-        p_eng_gate      = mk("ds41_engram_gate_add");
-        for (int b = 0; b < 8; ++b) {
-            char nb[64];
-            snprintf(nb, sizeof(nb), "ds41_mxfp8_gemv_b%d", b + 1);                p_mxfp8_gemv[b]   = mk(nb);
-            snprintf(nb, sizeof(nb), "ds41_woa_mxfp8_gemv_quant_b%d", b + 1);      p_woa_gemv[b]     = mk(nb);
-            snprintf(nb, sizeof(nb), "ds41_shared_w13_swiglu_quant_b%d", b + 1);   p_shared_w13[b]   = mk(nb);
-            snprintf(nb, sizeof(nb), "ds41_bf16_gemv_b%d", b + 1);                 p_bf16_gemv[b]    = mk(nb);
-            snprintf(nb, sizeof(nb), "ds41_bf16_gemv_1r_b%d", b + 1);              p_bf16_gemv_1r[b] = mk(nb);
-            snprintf(nb, sizeof(nb), "ds41_q4_g64_gemv_b%d", b + 1);               p_q4_gemv[b]      = mk(nb);
-        }
-        p_qkv_prep      = mk("ds41_qkv_norm_rope_pack");
-        p_rope_q        = mk("ds41_rope_q");
-        p_comp_pool     = mk("ds41_compressor_pool_pack");
-        p_idx_k_pack    = mk("ds41_indexer_k_norm_rope_pack");
-        p_idx_score     = mk("ds41_indexer_score");
-        p_idx_topk      = mk("ds41_indexer_topk");
-        p_csa2_splitk   = mk("ds41_csa2_splitk");
-        p_csa2_pre_nax  = mk("ds41_csa2_prefill_nax");
-        p_csa2_merge    = mk("ds41_csa2_merge_invrope_quant");
-        p_moe_gate_sc   = mk("ds41_moe_gate_scores");
-        p_moe_gate_tk   = mk("ds41_moe_gate_topk");
-        p_moe_gate_tk_grp = mk("ds41_moe_gate_topk_group");
-        p_moe_group     = mk("ds41_moe_group_routes");
-        p_moe_w13_c     = mk("ds41_moe_w13_coalesced");
-        p_moe_w2_c      = mk("ds41_moe_w2_coalesced");
-        p_moe_combine   = mk("ds41_moe_combine_hc_post");
-        p_moe_combine_sorted = mk("ds41_moe_combine_hc_post_sorted");
-        p_dspark_kv_app = mk("ds41_dspark_kv_append");
-        p_dspark_attn   = mk("ds41_dspark_attn");
-        p_mk_step       = mk("ds41_markov_q8_step");
-        p_mk_argmax     = mk("ds41_markov_argmax_final");
-        p_conf_head     = mk("ds41_confidence_head");
-        p_mxfp8_nax     = mk("ds41_mxfp8_gemm_nax");
-        p_mxfp8_nax_32  = mk("ds41_mxfp8_gemm_nax_bm32");
-        p_mxfp8_nax_128 = mk("ds41_mxfp8_gemm_nax_128x128");
-        p_mxfp8_nax_db  = mk("ds41_mxfp8_nax_db");
-        p_woa_nax       = mk("ds41_woa_mxfp8_gemm_nax");
-        p_woa_nax_32    = mk("ds41_woa_mxfp8_gemm_nax_bm32");
-        p_woa_nax_128   = mk("ds41_woa_mxfp8_gemm_nax_128x128");
-        p_woa_nax_db    = mk("ds41_woa_nax_db");
-        p_swiglu_pre    = mk("ds41_swiglu_quant_prefill");
-        p_moe_build_blk   = mk("ds41_moe_build_prefill_blocks");
-        p_moe_gather_h    = mk("ds41_moe_gather_x_half");
-        p_swiglu_sorted_h = mk("ds41_swiglu_quant_sorted_h");
-        p_moe_sg_nax_16   = mk("ds41_moe_mxfp4_sg_nax_bm16");
-        p_moe_sg_nax_32   = mk("ds41_moe_mxfp4_sg_nax_bm32");
-        p_moe_sg_nax_64   = mk("ds41_moe_mxfp4_sg_nax_bm64");
-        p_moe_sg_nax_128  = mk("ds41_moe_mxfp4_sg_nax_bm128");
-        p_moe_nax_8sg_128 = mk("ds41_moe_mxfp4_nax_8sg_bm128");
-        p_moe_bn128_16    = mk("ds41_moe_mxfp4_nax_bn128_bm16");
-        p_moe_bn128_32    = mk("ds41_moe_mxfp4_nax_bn128_bm32");
-        p_moe_bn128_64    = mk("ds41_moe_mxfp4_nax_bn128_bm64");
-        p_moe_bn128_128   = mk("ds41_moe_mxfp4_nax_bn128_bm128");
-        p_moe_w13_b1      = mk("ds41_moe_w13_b1");
-        p_moe_w2_b1       = mk("ds41_moe_w2_b1");
-        p_hc_mix_nax_fused= mk("ds41_hc_mix_nax_fused");
-        p_bf16_nax        = mk("ds41_bf16_gemm_nax");
-        p_lg_argmax_part  = mk("ds41_logits_argmax_part");
-        p_lg_argmax_fin   = mk("ds41_logits_argmax_fin");
-        p_lg_filter_cands = mk("ds41_filter_top_candidates_f32");
-        p_hc_mixes_part_tiled = mk("ds41_hc_mixes_part_tiled");
-        p_moe_gate_tk_raw = mk("ds41_moe_gate_topk_from_raw");
-        p_csa2_direct     = mk("ds41_csa2_direct");
-        p_csa2_dec_1pass  = mk("ds41_csa2_dec_1pass");
-        p_csa2_flash_nax  = mk("ds41_csa2_flash_nax");
-        p_deq_kv_win      = mk("ds41_dequant_kv_win_bf16");
-        p_deq_kv_comp     = mk("ds41_dequant_kv_comp_bf16");
-        p_idx_score_nax   = mk("ds41_indexer_score_nax");
-        p_moe_build_bkt   = mk("ds41_moe_build_blocks_bucketed");
-        p_moe_group_wide  = mk("ds41_moe_group_routes_wide");
-        p_moe_nax_db_32   = mk("ds41_moe_mxfp4_nax_db_bm32");
-        p_moe_nax_db_64   = mk("ds41_moe_mxfp4_nax_db_bm64");
-        p_moe_nax_db_128  = mk("ds41_moe_mxfp4_nax_db_bm128");
-        p_hc_mixes_part_b4    = mk("ds41_hc_mixes_part_b4");
-        p_bf16_nax_32         = mk("ds41_bf16_gemm_nax_bm32");
-        p_mxfp8_nax_sk        = mk("ds41_mxfp8_nax_sk");
-        p_woa_nax_sk          = mk("ds41_woa_nax_sk");
-        p_splitk_reduce       = mk("ds41_splitk_reduce_bf16");
-        p_moe_gate_sc_batched = mk("ds41_moe_gate_scores_batched");
-        p_mk_step_batch       = mk("ds41_markov_q8_step_batch");
-        p_mk_argmax_batch     = mk("ds41_markov_argmax_final_batch");
-        p_bf16_to_half        = mk("ds41_bf16_to_half");
-        p_mxfp8_nax_h         = mk("ds41_mxfp8_gemm_nax_h");
-        p_woa_nax_h           = mk("ds41_woa_mxfp8_gemm_nax_h");
-        p_mxfp8_nax_64        = mk("ds41_mxfp8_gemm_nax_bm64");
-        p_woa_nax_64          = mk("ds41_woa_mxfp8_gemm_nax_bm64");
-        p_csa2_flash_nax_h64  = mk("ds41_csa2_flash_nax_h64");
-        p_moe_w13_bk128_16    = mk("ds41_moe_w13_nax_bk128_bm16");
-        p_moe_w13_bk128_32    = mk("ds41_moe_w13_nax_bk128_bm32");
-        p_moe_w13_bk128_64    = mk("ds41_moe_w13_nax_bk128_bm64");
-        p_moe_w13_bk128_128   = mk("ds41_moe_w13_nax_bk128_bm128");
-        p_moe_w2_bk128_16     = mk("ds41_moe_w2_nax_bk128_bm16");
-        p_moe_w2_bk128_32     = mk("ds41_moe_w2_nax_bk128_bm32");
-        p_moe_w2_bk128_64     = mk("ds41_moe_w2_nax_bk128_bm64");
-        p_moe_w2_bk128_128    = mk("ds41_moe_w2_nax_bk128_bm128");
-        p_mxfp8_nax_bk128     = mk("ds41_mxfp8_nax_bk128");
-        p_woa_nax_bk128_quant = mk("ds41_woa_nax_bk128_quant");
-        p_shared_w13_nax_bk128= mk("ds41_shared_w13_nax_bk128");
-        // Round 6 verified bit-exact pipelines
-        p_bf16_nax_bn32         = mk("ds41_bf16_gemm_nax_bn32");
-        p_csa2_flash_r6_pipe    = mk("ds41_csa2_flash_r6_pipe");
-        p_moe_gather_h_r6       = mk("ds41_moe_gather_x_half_r6");
-        p_moe_combine_sorted_r6 = mk("ds41_moe_combine_sorted_r6");
-        p_deq_idx_k             = mk("ds41_dequant_idx_k_bf16");
-        p_idx_score_nax_direct  = mk("ds41_indexer_score_nax_direct");
-        // Round 7 verified bit-exact pipelines
-        p_mxfp8_nax_sk_bm64     = mk("ds41_mxfp8_nax_sk_bm64");
-        p_woa_nax_sk_bm64       = mk("ds41_woa_nax_sk_bm64");
-        p_moe_build_bkt8        = mk("ds41_moe_build_blocks_bkt8");
-        static const int bkt8_bms[8] = {16, 32, 48, 64, 80, 96, 112, 128};
         bool ok_r7_moe = true;
         for (int b = 0; b < 8; ++b) {
-            char nb13[64], nb2[64];
-            snprintf(nb13, sizeof(nb13), "ds41_moe_w13_r7_nl_bm%d", bkt8_bms[b]);
-            snprintf(nb2,  sizeof(nb2),  "ds41_moe_w2_r7_nl_bm%d",  bkt8_bms[b]);
-            p_moe_w13_r7[b] = mk(nb13);
-            p_moe_w2_r7[b]  = mk(nb2);
             if (!p_moe_w13_r7[b] || !p_moe_w2_r7[b]) ok_r7_moe = false;
         }
 
@@ -693,6 +734,7 @@ public:
         fflush(stdout);
         return p_embed_hc && p_bf16_nax && p_bf16_nax_32 && p_bf16_nax_bn32 && p_mxfp8_nax_sk && p_woa_nax_sk && p_splitk_reduce
             && p_mxfp8_nax_sk_bm64 && p_woa_nax_sk_bm64 && p_moe_build_bkt8 && ok_r7_moe
+            && p_comp_stash_batched_r8 && p_comp_carry_batched_r8
             && p_bf16_to_half && p_mxfp8_nax_h && p_woa_nax_h && p_mxfp8_nax_64 && p_woa_nax_64
             && p_csa2_flash_nax_h64 && p_csa2_flash_r6_pipe
             && p_moe_gather_h_r6 && p_moe_combine_sorted_r6 && p_deq_idx_k && p_idx_score_nax_direct
@@ -705,22 +747,24 @@ public:
             && p_csa2_flash_nax && p_csa2_dec_1pass && p_csa2_direct && p_idx_score_nax && p_lg_argmax_part && p_lg_filter_cands;
     }
 
-    void alloc_slot_from_arena(int slot, ergo::MetalArena& arena) {
+    void alloc_slot_from_arena(int slot, ergo::MetalArena& arena, int w_cap = WIN_CAP, int m_seq = MAX_SEQ) {
         auto& sl = slots[slot];
+        sl.win_cap = w_cap;
+        sl.max_seq = m_seq;
         for (int l = 0; l < N_LAYERS; ++l) {
-            sl.kv_win[l] = arena.alloc((size_t)WIN_CAP * 528u);
+            sl.kv_win[l] = arena.alloc((size_t)w_cap * 528u);
         }
         for (int k = 0; k < KV_SRC_COUNT; ++k) {
             int r = COMPRESS_RATIOS[KV_SRC_LAYERS[k]];
-            size_t cap = (size_t)(MAX_SEQ / r);
+            size_t cap = (size_t)(m_seq / r);
             sl.kv_comp[k] = arena.alloc(cap * 288u);
             sl.idx_k[k]   = arena.alloc(cap * 68u);
         }
         for (int k = 0; k < 3; ++k) {
             sl.comp_carry_kv[k]  = arena.alloc(512u * 4u);
             sl.comp_carry_g[k]   = arena.alloc(512u * 4u);
-            sl.verify_comp_kv[k] = arena.alloc(32u * 512u * 4u);
-            sl.verify_comp_g[k]  = arena.alloc(32u * 512u * 4u);
+            sl.verify_comp_kv[k] = arena.alloc(68u * 512u * 4u); // supports R<=64 escalating PLD!
+            sl.verify_comp_g[k]  = arena.alloc(68u * 512u * 4u);
         }
         for (int m = 0; m < N_MTP_LAYERS; ++m) {
             sl.dspark_kv[m] = arena.alloc(128u * 512u * 2u);
@@ -731,10 +775,10 @@ public:
     void ensure_slot_allocated(int slot) {
         if (slot < 0 || slot >= MAX_SLOTS || slots[slot].allocated) return;
         if (!kv_arena_) {
-            // 320 MiB slabs -> 1 slot per slab, grows lazily up to 12 extra slots (~3.6 GiB max at c16!)
-            kv_arena_ = std::make_unique<ergo::MetalArena>(ctx, 320ull << 20, 640ull << 20, false, false);
+            // Move 37 R8 Compact Lazy Slots: ~57 MiB/slot (WIN_CAP=2048, MAX_SEQ=16384) -> 28 slots in ~1.6 GiB!
+            kv_arena_ = std::make_unique<ergo::MetalArena>(ctx, 256ull << 20, 512ull << 20, false, false);
         }
-        alloc_slot_from_arena(slot, *kv_arena_);
+        alloc_slot_from_arena(slot, *kv_arena_, WIN_CAP_LAZY, MAX_SEQ_LAZY);
         mm_residency_commit(ctx);
     }
 
@@ -1138,7 +1182,7 @@ public:
 
     // Encode GPU Argmax (all greedy) or Exact Top-Candidate Filter (any T>0) directly after lm_head in SAME CB!
     void enc_post_logits_sample(int n_rows, const float* row_inv_temps) {
-        if (n_rows <= 0 || n_rows > 64 || !row_inv_temps) return;
+        if (n_rows <= 0 || n_rows > MAX_M_VERIFY || !row_inv_temps) return;
         bool any_stoch = false;
         float* inv_dst = (float*)lg_inv_t_buf.cpu_ptr;
         for (int r = 0; r < n_rows; ++r) {
@@ -1371,8 +1415,8 @@ public:
         const int M_orig = M;
         auto& sl = slots[slot];
         int start = sl.pos;
-        if (start + M > MAX_SEQ) {
-            fprintf(stderr, "[engine] sequence overflow: %d + %d > %d\n", start, M, MAX_SEQ);
+        if (start + M > sl.max_seq) {
+            fprintf(stderr, "[engine] sequence overflow: %d + %d > %d\n", start, M, sl.max_seq);
             return false;
         }
 
@@ -1435,7 +1479,7 @@ public:
         uint32_t* ws = (uint32_t*)win_slot_buf.cpu_ptr;
         for (int i = 0; i < M; ++i) {
             qp[i] = (uint32_t)(start + i);
-            ws[i] = (uint32_t)((start + i) % WIN_CAP);
+            ws[i] = (uint32_t)((start + i) % sl.win_cap);
         }
         std::memcpy(step_cos_l.cpu_ptr, cos_local_host.data() + (size_t)start * 32, (size_t)M * 32 * sizeof(float));
         std::memcpy(step_sin_l.cpu_ptr, sin_local_host.data() + (size_t)start * 32, (size_t)M * 32 * sizeof(float));
@@ -1660,7 +1704,7 @@ public:
             // 4. q_norm + kv_norm + RoPE + pack_fp8 into kv_win[l]
             {
                 mm_enc_set_pipeline(ctx, p_qkv_prep);
-                QKVPrepParams p{(uint32_t)M, Q_LORA_RANK, HEAD_DIM, ROPE_DIM, WIN_CAP, (uint32_t)start_cur, NORM_EPS};
+                QKVPrepParams p{(uint32_t)M, Q_LORA_RANK, HEAD_DIM, ROPE_DIM, (uint32_t)sl.win_cap, (uint32_t)start_cur, NORM_EPS};
                 mm_argtable_set_addr(at, 0, qa_buf.gpu_addr);
                 mm_argtable_set_addr(at, 1, kvi_buf.gpu_addr);
                 mm_argtable_set_addr(at, 2, blk.q_norm.gpu_addr);
@@ -1879,7 +1923,7 @@ public:
                 uint32_t tot_k = w_slots + c_slots;
                 if (tot_k <= 64u) {
                     mm_enc_set_pipeline(ctx, p_csa2_direct);
-                    CSA2AttnParams p{(uint32_t)M, w_slots, c_slots, WIN_CAP, c_len, 1u, w_floor, 1.0f / std::sqrt((float)HEAD_DIM)};
+                    CSA2AttnParams p{(uint32_t)M, w_slots, c_slots, (uint32_t)sl.win_cap, c_len, 1u, w_floor, 1.0f / std::sqrt((float)HEAD_DIM)};
                     mm_argtable_set_addr(at, 0, q_buf.gpu_addr);
                     mm_argtable_set_addr(at, 1, sl.kv_win[l].gpu_addr);
                     mm_argtable_set_addr(at, 2, (c_len > 0u) ? sl.kv_comp[cur_kv_src].gpu_addr : sl.kv_win[l].gpu_addr);
@@ -1898,7 +1942,7 @@ public:
                     uint32_t w_sk = (uint32_t)SWA_WIN;
                     uint32_t n_splits = std::min(10u, 2u + (c_slots + 63u) / 64u);
                     mm_enc_set_pipeline(ctx, p_csa2_splitk);
-                    CSA2AttnParams p{(uint32_t)M, w_sk, c_slots, WIN_CAP, c_len, n_splits, w_floor, 1.0f / std::sqrt((float)HEAD_DIM)};
+                    CSA2AttnParams p{(uint32_t)M, w_sk, c_slots, (uint32_t)sl.win_cap, c_len, n_splits, w_floor, 1.0f / std::sqrt((float)HEAD_DIM)};
                     mm_argtable_set_addr(at, 0, q_buf.gpu_addr);
                     mm_argtable_set_addr(at, 1, sl.kv_win[l].gpu_addr);
                     mm_argtable_set_addr(at, 2, (c_len > 0u) ? sl.kv_comp[cur_kv_src].gpu_addr : sl.kv_win[l].gpu_addr);
@@ -1925,10 +1969,10 @@ public:
             } else {
                 // One-shot exact pre-dequant of active kv_win rows (~0.009 ms) + kv_comp once per KV source!
                 int win_lo_min = std::max((int)w_floor, start_cur - 127);
-                int win_n_deq  = std::min(WIN_CAP, (start_cur + M) - win_lo_min);
+                int win_n_deq  = std::min(sl.win_cap, (start_cur + M) - win_lo_min);
                 if (win_n_deq > 0) {
                     mm_enc_set_pipeline(ctx, p_deq_kv_win);
-                    DequantKVParams dp{(uint32_t)win_n_deq, (uint32_t)(win_lo_min % WIN_CAP), (uint32_t)WIN_CAP};
+                    DequantKVParams dp{(uint32_t)win_n_deq, (uint32_t)(win_lo_min % sl.win_cap), (uint32_t)sl.win_cap};
                     mm_argtable_set_addr(at, 0, sl.kv_win[l].gpu_addr);
                     mm_argtable_set_addr(at, 1, kv_win_bf16.gpu_addr);
                     mm_argtable_set_addr(at, 2, mm_push_constants(ctx, &dp, sizeof(dp)));
@@ -1950,7 +1994,7 @@ public:
 
                 bool use_h64 = (M > 64);
                 mm_enc_set_pipeline(ctx, use_h64 ? p_csa2_flash_r6_pipe : p_csa2_flash_nax);
-                CSA2NaxParams p{(uint32_t)M, 0u, w_slots, c_slots, WIN_CAP, c_len, use_comp_bf ? 1u : 0u, w_floor, 1.0f / std::sqrt((float)HEAD_DIM)};
+                CSA2NaxParams p{(uint32_t)M, 0u, w_slots, c_slots, (uint32_t)sl.win_cap, c_len, use_comp_bf ? 1u : 0u, w_floor, 1.0f / std::sqrt((float)HEAD_DIM)};
                 mm_argtable_set_addr(at, 0, q_buf.gpu_addr);
                 mm_argtable_set_addr(at, 1, kv_win_bf16.gpu_addr);
                 mm_argtable_set_addr(at, 2, kv_comp_bf16.gpu_addr);
@@ -2357,15 +2401,17 @@ public:
             const char* e = std::getenv("DS41_RAMP_CHUNK0");
             return e ? std::atoi(e) : 0;
         }();
+        ensure_slot_allocated(slot);
+        const int slot_max_m = std::min(MAX_M, std::max(512, slots[slot].win_cap - SWA_WIN));
         auto pick_chunk = [&](int cur_off) -> int {
             int rem = total_len - cur_off;
             if (rem <= 0) return 0;
             if (use_ced && cur_off == 0 && ramp0_cfg > 0 && rem > (ramp0_cfg + min_last_chunk)) {
                 int r0 = (ramp0_cfg & ~1);
-                if (r0 >= 512 && r0 < MAX_M) return r0;
+                if (r0 >= 512 && r0 < slot_max_m) return r0;
             }
-            int c = std::min(rem, MAX_M);
-            if (use_ced && rem > MAX_M && (rem - c) < min_last_chunk) {
+            int c = std::min(rem, slot_max_m);
+            if (use_ced && rem > slot_max_m && (rem - c) < min_last_chunk) {
                 c = rem - min_last_chunk;
             }
             return c;
@@ -3276,9 +3322,9 @@ public:
             m_offs[r] = M_tot;
             starts[r] = slots[slot_ids[r]].pos;
             M_tot += lens[r];
-            if (starts[r] + lens[r] > MAX_SEQ) return false;
+            if (starts[r] + lens[r] > slots[slot_ids[r]].max_seq) return false;
         }
-        int max_m_tot = logits_last_only ? 1024 : 64;
+        int max_m_tot = logits_last_only ? 1536 : MAX_M_VERIFY;
         if (M_tot <= 0 || M_tot > max_m_tot) return false;
 
         // 1. Per-slot rollback stash + Engram hashes & fast F_NOCACHE pool gather
@@ -3327,10 +3373,11 @@ public:
         int n_comp_r2[MAX_SLOTS];
         for (int r = 0; r < n_reqs; ++r) {
             int mr = lens[r], off = m_offs[r], st = starts[r];
+            int wcap = slots[slot_ids[r]].win_cap;
             std::memcpy(tids + off, tok_ptrs[r], (size_t)mr * sizeof(int32_t));
             for (int i = 0; i < mr; ++i) {
                 qp[off + i] = (uint32_t)(st + i);
-                ws[off + i] = (uint32_t)((st + i) % WIN_CAP);
+                ws[off + i] = (uint32_t)((st + i) % wcap);
             }
             std::memcpy((float*)step_cos_l.cpu_ptr + (size_t)off * 32, cos_local_host.data() + (size_t)st * 32, (size_t)mr * 32 * sizeof(float));
             std::memcpy((float*)step_sin_l.cpu_ptr + (size_t)off * 32, sin_local_host.data() + (size_t)st * 32, (size_t)mr * 32 * sizeof(float));
@@ -3471,7 +3518,8 @@ public:
             mm_enc_set_pipeline(ctx, p_qkv_prep);
             for (int r = 0; r < n_reqs; ++r) {
                 int mr = lens[r], off = m_offs[r];
-                QKVPrepParams p{(uint32_t)mr, Q_LORA_RANK, HEAD_DIM, ROPE_DIM, WIN_CAP, (uint32_t)starts[r], NORM_EPS};
+                auto& sl = slots[slot_ids[r]];
+                QKVPrepParams p{(uint32_t)mr, Q_LORA_RANK, HEAD_DIM, ROPE_DIM, (uint32_t)sl.win_cap, (uint32_t)starts[r], NORM_EPS};
                 mm_argtable_set_addr(at, 0, qa_buf.gpu_addr  + (size_t)off * Q_LORA_RANK * 2u);
                 mm_argtable_set_addr(at, 1, kvi_buf.gpu_addr + (size_t)off * HEAD_DIM * 2u);
                 mm_argtable_set_addr(at, 2, blk.q_norm.gpu_addr);
@@ -3513,26 +3561,30 @@ public:
                 }
                 mm_enc_barrier(ctx);
 
-                // Batched across ALL slots (kills 244 serial compressor barriers at c16!)
+                // Move 37 R8: Zero-Blit Batched Compressor Stash (replaces up to 128 serial blits with 1 dispatch!)
                 if (r_comp > 1 && save_verify_stash) {
-                    size_t row_b = HEAD_DIM * sizeof(float);
+                    CompStashBatchedParams sp{};
+                    sp.n_reqs = (uint32_t)n_reqs;
+                    sp.dim = HEAD_DIM;
+                    uint32_t max_rows = 1u;
                     for (int r = 0; r < n_reqs; ++r) {
                         auto& sl = slots[slot_ids[r]];
-                        int mr = lens[r], off = m_offs[r], st = starts[r];
-                        int has_carry = st % r_comp;
-                        if (has_carry) {
-                            mm_enc_copy_buf(ctx, sl.comp_carry_kv[cur_kv_src].buf, sl.comp_carry_kv[cur_kv_src].offset,
-                                            sl.verify_comp_kv[cur_kv_src].buf, sl.verify_comp_kv[cur_kv_src].offset, row_b);
-                            mm_enc_copy_buf(ctx, sl.comp_carry_g[cur_kv_src].buf, sl.comp_carry_g[cur_kv_src].offset,
-                                            sl.verify_comp_g[cur_kv_src].buf, sl.verify_comp_g[cur_kv_src].offset, row_b);
-                        }
-                        mm_enc_copy_buf(ctx, comp_kv_f32.buf, comp_kv_f32.offset + (size_t)off * row_b,
-                                        sl.verify_comp_kv[cur_kv_src].buf, sl.verify_comp_kv[cur_kv_src].offset + (size_t)has_carry * row_b,
-                                        (size_t)mr * row_b);
-                        mm_enc_copy_buf(ctx, comp_g_f32.buf, comp_g_f32.offset + (size_t)off * row_b,
-                                        sl.verify_comp_g[cur_kv_src].buf, sl.verify_comp_g[cur_kv_src].offset + (size_t)has_carry * row_b,
-                                        (size_t)mr * row_b);
+                        uint32_t hc = (uint32_t)(starts[r] % r_comp);
+                        sp.m_off[r] = (uint32_t)m_offs[r];
+                        sp.lens[r]  = (uint32_t)lens[r];
+                        sp.has_carry[r] = hc;
+                        sp.carry_kv_addr[r] = sl.comp_carry_kv[cur_kv_src].gpu_addr;
+                        sp.carry_g_addr[r]  = sl.comp_carry_g[cur_kv_src].gpu_addr;
+                        sp.dst_kv_addr[r]   = sl.verify_comp_kv[cur_kv_src].gpu_addr;
+                        sp.dst_g_addr[r]    = sl.verify_comp_g[cur_kv_src].gpu_addr;
+                        if (hc + (uint32_t)lens[r] > max_rows) max_rows = hc + (uint32_t)lens[r];
                     }
+                    mm_enc_set_pipeline(ctx, p_comp_stash_batched_r8);
+                    mm_argtable_set_addr(at, 0, comp_kv_f32.gpu_addr);
+                    mm_argtable_set_addr(at, 1, comp_g_f32.gpu_addr);
+                    mm_argtable_set_addr(at, 2, mm_push_constants(ctx, &sp, sizeof(sp)));
+                    mm_enc_set_argtable(ctx, at);
+                    mm_enc_dispatch_tg(ctx, max_rows, (uint32_t)n_reqs, 1, 128, 1, 1);
                     mm_enc_barrier(ctx);
                 }
 
@@ -3594,17 +3646,27 @@ public:
                 }
                 bool any_carry = false;
                 if (r_comp > 1) {
-                    size_t row_b = HEAD_DIM * sizeof(float);
+                    CompCarryBatchedParams cp{};
+                    cp.n_reqs = (uint32_t)n_reqs;
+                    cp.dim = HEAD_DIM;
                     for (int r = 0; r < n_reqs; ++r) {
                         auto& sl = slots[slot_ids[r]];
                         int mr = lens[r], off = m_offs[r], st = starts[r];
                         if (((st + mr) % 2) == 1) {
                             any_carry = true;
-                            mm_enc_copy_buf(ctx, comp_kv_f32.buf, comp_kv_f32.offset + (size_t)(off + mr - 1) * row_b,
-                                            sl.comp_carry_kv[cur_kv_src].buf, sl.comp_carry_kv[cur_kv_src].offset, row_b);
-                            mm_enc_copy_buf(ctx, comp_g_f32.buf, comp_g_f32.offset + (size_t)(off + mr - 1) * row_b,
-                                            sl.comp_carry_g[cur_kv_src].buf, sl.comp_carry_g[cur_kv_src].offset, row_b);
+                            cp.active[r] = 1u;
+                            cp.src_row[r] = (uint32_t)(off + mr - 1);
+                            cp.carry_kv_addr[r] = sl.comp_carry_kv[cur_kv_src].gpu_addr;
+                            cp.carry_g_addr[r]  = sl.comp_carry_g[cur_kv_src].gpu_addr;
                         }
+                    }
+                    if (any_carry) {
+                        mm_enc_set_pipeline(ctx, p_comp_carry_batched_r8);
+                        mm_argtable_set_addr(at, 0, comp_kv_f32.gpu_addr);
+                        mm_argtable_set_addr(at, 1, comp_g_f32.gpu_addr);
+                        mm_argtable_set_addr(at, 2, mm_push_constants(ctx, &cp, sizeof(cp)));
+                        mm_enc_set_argtable(ctx, at);
+                        mm_enc_dispatch_tg(ctx, (uint32_t)n_reqs, 1, 1, 128, 1, 1);
                     }
                 }
                 if (any_nout || any_carry) mm_enc_barrier(ctx);
@@ -3701,9 +3763,9 @@ public:
                 uint32_t c_len   = (ratio > 0 && cur_kv_src >= 0) ? (uint32_t)sl.comp_len[cur_kv_src] : 0u;
                 uint32_t c_slots = (c_len > 0u) ? std::min(c_len, (uint32_t)INDEX_TOPK) : 0u;
                 uint32_t tot_k   = w_slots + c_slots;
-                if (tot_k <= 64u || logits_last_only || (off + mr) > 64) {
+                if (tot_k <= 64u || logits_last_only || (off + mr) > MAX_M_VERIFY) {
                     mm_enc_set_pipeline(ctx, p_csa2_direct);
-                    CSA2AttnParams p{(uint32_t)mr, w_slots, c_slots, WIN_CAP, c_len, 1u, 0u, 1.0f / std::sqrt((float)HEAD_DIM)};
+                    CSA2AttnParams p{(uint32_t)mr, w_slots, c_slots, (uint32_t)sl.win_cap, c_len, 1u, 0u, 1.0f / std::sqrt((float)HEAD_DIM)};
                     mm_argtable_set_addr(at, 0, q_buf.gpu_addr + (size_t)off * N_HEADS * HEAD_DIM * 2u);
                     mm_argtable_set_addr(at, 1, sl.kv_win[l].gpu_addr);
                     mm_argtable_set_addr(at, 2, (c_len > 0u) ? sl.kv_comp[cur_kv_src].gpu_addr : sl.kv_win[l].gpu_addr);
@@ -3723,7 +3785,7 @@ public:
                     any_splitk = true;
                     uint64_t part_r = attn_partial_buf.gpu_addr + (size_t)off * N_HEADS * 10u * 514u * 4u;
                     mm_enc_set_pipeline(ctx, p_csa2_splitk);
-                    CSA2AttnParams p{(uint32_t)mr, w_sk, c_slots, WIN_CAP, c_len, ns, 0u, 1.0f / std::sqrt((float)HEAD_DIM)};
+                    CSA2AttnParams p{(uint32_t)mr, w_sk, c_slots, (uint32_t)sl.win_cap, c_len, ns, 0u, 1.0f / std::sqrt((float)HEAD_DIM)};
                     mm_argtable_set_addr(at, 0, q_buf.gpu_addr + (size_t)off * N_HEADS * HEAD_DIM * 2u);
                     mm_argtable_set_addr(at, 1, sl.kv_win[l].gpu_addr);
                     mm_argtable_set_addr(at, 2, (c_len > 0u) ? sl.kv_comp[cur_kv_src].gpu_addr : sl.kv_win[l].gpu_addr);
@@ -3800,26 +3862,62 @@ public:
                 enc_hc_mixes_finish(blk.hc_ffn_scale, blk.hc_ffn_base,
                                     pre_buf[h_next].gpu_addr, post_buf.gpu_addr, comb_buf.gpu_addr, (uint32_t)M_tot);
             }
-            if (M_tot <= 64) {
-                enc_moe_gate_scores_only(x_norm_buf.gpu_addr, blk.gate_w, blk.gate_bias, (uint32_t)M_tot, N_EXPERTS, TOP_K);
-                enc_mxfp8_pair(x_q_buf.gpu_addr,
-                               blk.shared_w1, shared_inter_buf.gpu_addr, MOE_INTER,
-                               blk.shared_w3, shared_up_buf.gpu_addr,    MOE_INTER,
-                               (uint32_t)M_tot, H_DIM);
-                mm_enc_barrier(ctx);
-                enc_moe_gate_topk_group((uint32_t)M_tot, N_EXPERTS, TOP_K);
-                {
-                    mm_enc_set_pipeline(ctx, p_swiglu_pre);
-                    SwiGLUPrefillParams sp{(uint32_t)M_tot, MOE_INTER, 0u, SWIGLU_LIMIT};
-                    mm_argtable_set_addr(at, 0, shared_inter_buf.gpu_addr);
-                    mm_argtable_set_addr(at, 1, shared_up_buf.gpu_addr);
-                    mm_argtable_set_addr(at, 2, topk_w_buf.gpu_addr);
-                    mm_argtable_set_addr(at, 3, shared_inter_buf.gpu_addr);
-                    mm_argtable_set_addr(at, 4, mm_push_constants(ctx, &sp, sizeof(sp)));
-                    mm_enc_set_argtable(ctx, at);
-                    mm_enc_dispatch_tg(ctx, ((uint32_t)M_tot * MOE_INTER + 255u) / 256u, 1, 1, 256, 1, 1);
+            if (M_tot <= MAX_M_VERIFY) {
+                if (M_tot <= 64) {
+                    enc_moe_gate_scores_only(x_norm_buf.gpu_addr, blk.gate_w, blk.gate_bias, (uint32_t)M_tot, N_EXPERTS, TOP_K);
+                    enc_mxfp8_pair(x_q_buf.gpu_addr,
+                                   blk.shared_w1, shared_inter_buf.gpu_addr, MOE_INTER,
+                                   blk.shared_w3, shared_up_buf.gpu_addr,    MOE_INTER,
+                                   (uint32_t)M_tot, H_DIM);
+                    mm_enc_barrier(ctx);
+                    enc_moe_gate_topk_group((uint32_t)M_tot, N_EXPERTS, TOP_K);
+                    {
+                        mm_enc_set_pipeline(ctx, p_swiglu_pre);
+                        SwiGLUPrefillParams sp{(uint32_t)M_tot, MOE_INTER, 0u, SWIGLU_LIMIT};
+                        mm_argtable_set_addr(at, 0, shared_inter_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 1, shared_up_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 2, topk_w_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 3, shared_inter_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 4, mm_push_constants(ctx, &sp, sizeof(sp)));
+                        mm_enc_set_argtable(ctx, at);
+                        mm_enc_dispatch_tg(ctx, ((uint32_t)M_tot * MOE_INTER + 255u) / 256u, 1, 1, 256, 1, 1);
+                    }
+                    mm_enc_barrier(ctx);
+                } else {
+                    // M_tot in 65..128 (c32 coupon-collector regime!): fused BK=128 shared + wide routes + CoalMoE B<=4!
+                    enc_moe_gate(x_norm_buf.gpu_addr, blk.gate_w, blk.gate_bias, (uint32_t)M_tot, N_EXPERTS, TOP_K);
+                    {
+                        mm_enc_set_pipeline(ctx, p_shared_w13_nax_bk128);
+                        SharedW13Bk128Params sp{(uint32_t)M_tot, MOE_INTER, H_DIM, SWIGLU_LIMIT};
+                        mm_argtable_set_addr(at, 0, x_q_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 1, blk.shared_w1.w.gpu_addr);
+                        mm_argtable_set_addr(at, 2, blk.shared_w1.s.gpu_addr);
+                        mm_argtable_set_addr(at, 3, blk.shared_w3.w.gpu_addr);
+                        mm_argtable_set_addr(at, 4, blk.shared_w3.s.gpu_addr);
+                        mm_argtable_set_addr(at, 5, shared_inter_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 6, mm_push_constants(ctx, &sp, sizeof(sp)));
+                        mm_enc_set_argtable(ctx, at);
+                        mm_enc_dispatch_tg(ctx, MOE_INTER / 32u, ((uint32_t)M_tot + 127u) / 128u, 1, 128, 1, 1);
+                    }
+                    mm_enc_barrier(ctx);
+                    {
+                        mm_enc_set_pipeline(ctx, p_moe_group_wide);
+                        MoEGroupParams gp{(uint32_t)M_tot, TOP_K, N_EXPERTS, MOE_INTER / 32u, H_DIM / 8u, ROUTE_SCALE};
+                        mm_argtable_set_addr(at, 0, topk_ids_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 1, n_uniq_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 2, uniq_exp_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 3, uniq_start_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 4, uniq_cnt_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 5, pair_tok_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 6, pair_slot_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 7, indirect_w13_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 8, indirect_w2_buf.gpu_addr);
+                        mm_argtable_set_addr(at, 9, mm_push_constants(ctx, &gp, sizeof(gp)));
+                        mm_enc_set_argtable(ctx, at);
+                        mm_enc_dispatch_tg(ctx, 1, 1, 1, 256, 1, 1);
+                    }
+                    mm_enc_barrier(ctx);
                 }
-                mm_enc_barrier(ctx);
                 // Overlap shared_w2 with routed experts w13/w2 (saves 40 barriers!)
                 uint32_t sw2_sk = 1u;
                 enc_mxfp8_launch(shared_inter_buf.gpu_addr, blk.shared_w2, shared_out_buf.gpu_addr, (uint32_t)M_tot, H_DIM, MOE_INTER, 0, sw2_sk);
@@ -4044,7 +4142,7 @@ public:
             uint8_t* dst = snap.kv_win_data.data() + (size_t)l * win_n * 528u;
             for (int i = 0; i < win_n; ++i) {
                 int p_abs = sl.pos - win_n + i;
-                int ring_slot = p_abs % WIN_CAP;
+                int ring_slot = p_abs % sl.win_cap;
                 std::memcpy(dst + (size_t)i * 528u, src + (size_t)ring_slot * 528u, 528u);
             }
         }
@@ -4085,7 +4183,7 @@ public:
             const uint8_t* src = snap.kv_win_data.data() + (size_t)l * win_n * 528u;
             for (int i = 0; i < win_n; ++i) {
                 int p_abs = sl.pos - win_n + i;
-                int ring_slot = p_abs % WIN_CAP;
+                int ring_slot = p_abs % sl.win_cap;
                 std::memcpy(dst + (size_t)ring_slot * 528u, src + (size_t)i * 528u, 528u);
             }
         }
@@ -4137,8 +4235,8 @@ public:
     int save_prefix_gpu_at(int slot, int target_pos, const int32_t* last3_toks, bool encoder_only = false) {
         auto& sl = slots[slot];
         if (target_pos <= 0 || target_pos > sl.pos) return -1;
-        // Require encoder_only snapshots to be even-aligned (so r=2 carry is empty!) and within WIN_CAP of sl.pos
-        if (encoder_only && ((target_pos & 1) != 0 || (sl.pos - target_pos) > (WIN_CAP - SWA_WIN))) return -1;
+        // Require encoder_only snapshots to be even-aligned (so r=2 carry is empty!) and within sl.win_cap of sl.pos
+        if (encoder_only && ((target_pos & 1) != 0 || (sl.pos - target_pos) > (sl.win_cap - SWA_WIN))) return -1;
         int pidx = -1;
         for (int i = 0; i < MAX_PREFIX_SLOTS; ++i) {
             if (!prefix_pool[i].in_use) { pidx = i; break; }
@@ -4166,8 +4264,8 @@ public:
 
         int win_n = std::min(target_pos, SWA_WIN);
         int win_start_abs = target_pos - win_n;
-        int ring_start = win_start_abs % WIN_CAP;
-        int first_chunk = std::min(win_n, WIN_CAP - ring_start);
+        int ring_start = win_start_abs % sl.win_cap;
+        int first_chunk = std::min(win_n, sl.win_cap - ring_start);
         int second_chunk = win_n - first_chunk;
         int n_save_layers = encoder_only ? (CED_MID + 1) : N_LAYERS;
 
@@ -4217,6 +4315,7 @@ public:
         ensure_slot_allocated(slot);
         const auto& ps = prefix_pool[pidx];
         auto& sl = slots[slot];
+        if (ps.pos > sl.max_seq) return false;
         sl.pos = ps.pos;
         std::memcpy(sl.comp_len, ps.comp_len, sizeof(sl.comp_len));
         std::memcpy(sl.engram_hist, ps.engram_hist, sizeof(sl.engram_hist));
@@ -4225,8 +4324,8 @@ public:
 
         int win_n = std::min(ps.pos, SWA_WIN);
         int win_start_abs = ps.pos - win_n;
-        int ring_start = win_start_abs % WIN_CAP;
-        int first_chunk = std::min(win_n, WIN_CAP - ring_start);
+        int ring_start = win_start_abs % sl.win_cap;
+        int first_chunk = std::min(win_n, sl.win_cap - ring_start);
         int second_chunk = win_n - first_chunk;
         int n_rest_layers = ps.encoder_only ? (CED_MID + 1) : N_LAYERS;
 
@@ -4275,6 +4374,31 @@ public:
         if (pidx >= 0 && pidx < MAX_PREFIX_SLOTS) {
             prefix_pool[pidx].in_use = false;
         }
+    }
+
+    // Move 37 R8: Zero-Copy Live-Slot Exact Sub-Prefix Truncation (0 GPU blits, 0-ULP exact!)
+    // Reuses a live slot's existing kv_win ring buffer + kv_comp + idx_k directly at any even target_pos
+    // within (sl.win_cap - SWA_WIN) of sl.pos!
+    bool truncate_slot_for_reuse(int slot, int target_pos, const int32_t* last3_toks, bool encoder_only) {
+        if (slot < 0 || slot >= MAX_SLOTS || !slots[slot].allocated) return false;
+        auto& sl = slots[slot];
+        if (target_pos <= 0 || target_pos > sl.pos || (target_pos & 1) != 0) return false;
+        if ((sl.pos - target_pos) > (sl.win_cap - SWA_WIN)) return false;
+        sl.pos = target_pos;
+        for (int k = 0; k < KV_SRC_COUNT; ++k) {
+            int r = COMPRESS_RATIOS[KV_SRC_LAYERS[k]];
+            sl.comp_len[k] = target_pos / r;
+        }
+        if (last3_toks && engram.initialized) {
+            int vlen = (int)engram.token_map.size();
+            for (int i = 0; i < 3; ++i) {
+                int32_t tid = last3_toks[i];
+                sl.engram_hist[i] = (tid < 0) ? -1 : ((tid < vlen) ? (int64_t)engram.token_map[tid] : engram.pad_id);
+            }
+        }
+        if (encoder_only) sl.dspark_offset = target_pos;
+        sl.has_verify_stash = false;
+        return true;
     }
 };
 

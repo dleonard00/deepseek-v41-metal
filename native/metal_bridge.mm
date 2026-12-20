@@ -39,7 +39,7 @@ struct MMArgTable {
     id<MTL4ArgumentTable> table;
 };
 
-static constexpr size_t CONST_RING_SIZE = 4 * 1024 * 1024; // 4 MiB total (1 MiB per rotating CMD_RING slot)
+static constexpr size_t CONST_RING_SIZE = 16 * 1024 * 1024; // 16 MiB total (4 MiB per rotating CMD_RING slot, supports c32!)
 static constexpr int CMD_RING = 4; // Rotating (allocator, cmdbuf, const_slice) slots prevent Metal 4 async races
 static constexpr size_t CONST_SLOT_SIZE = CONST_RING_SIZE / CMD_RING;
 
@@ -177,7 +177,7 @@ MMContext* mm_init(const char* metallib_path) {
                         err ? err.localizedDescription.UTF8String : "unknown");
                 return nullptr;
             }
-            NSArray<NSString*>* tu_files = @[@"kernels_ds41.metal", @"kernels_r6.metal", @"kernels_r7.metal"];
+            NSArray<NSString*>* tu_files = @[@"kernels_ds41.metal", @"kernels_r6.metal", @"kernels_r7.metal", @"kernels_r8.metal"];
             const size_t n_tu = tu_files.count;
             std::vector<id<MTLLibrary>> built(n_tu, nil);
             id<MTLLibrary> __strong* built_p = built.data();
