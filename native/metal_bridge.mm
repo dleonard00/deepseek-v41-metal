@@ -177,7 +177,7 @@ MMContext* mm_init(const char* metallib_path) {
                         err ? err.localizedDescription.UTF8String : "unknown");
                 return nullptr;
             }
-            NSArray<NSString*>* tu_files = @[@"kernels_ds41.metal", @"kernels_r6.metal", @"kernels_r7.metal", @"kernels_r8.metal"];
+            NSArray<NSString*>* tu_files = @[@"kernels_ds41.metal", @"kernels_r6.metal", @"kernels_r7.metal", @"kernels_r8.metal", @"kernels_r9.metal"];
             const size_t n_tu = tu_files.count;
             std::vector<id<MTLLibrary>> built(n_tu, nil);
             id<MTLLibrary> __strong* built_p = built.data();
@@ -727,6 +727,13 @@ uint64_t mm_cmd_submit_async(MMContext* ctx) {
         pthread_mutex_unlock(&ctx->queue_lock);
         return ticket;
     }
+}
+
+void mm_cmd_queue_wait_ticket(MMContext* ctx, uint64_t ticket) {
+    if (!ctx || ticket == 0) return;
+    pthread_mutex_lock(&ctx->queue_lock);
+    [ctx->queue waitForEvent:ctx->event value:ticket];
+    pthread_mutex_unlock(&ctx->queue_lock);
 }
 
 int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {

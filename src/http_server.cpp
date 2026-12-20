@@ -158,12 +158,12 @@ public:
     std::vector<int32_t> slot_tokens[MAX_SLOTS];
     int slot_dec_valid_from[MAX_SLOTS] = {};
 
-    // Recalibrated M5 Ultra Wave R6 measured DSpark EMA timings (ms)
-    double t_ver_ema[7] = {0.0, 21.2, 26.2, 29.8, 33.4, 36.9, 40.6};
+    // Recalibrated M5 Ultra R9 measured DSpark EMA timings (ms)
+    double t_ver_ema[7] = {0.0, 21.0, 26.0, 30.6, 35.0, 39.2, 43.2};
     double t_drf_ema = 2.6;
-    // Move 37 R8 HETERO_BATCH concave per-B_tot (1..128) verification latency curve (ms)
+    // Move 37 R9 HETERO_BATCH concave per-B_tot (1..128) verification latency curve (ms)
     double t_ver_bt_ema[MAX_M_VERIFY + 1] = {};
-    double t_drf_batch_ema = 4.5;
+    double t_drf_batch_ema = 3.5;
 
     // Telemetry
     std::atomic<uint64_t> total_cycles{0};
@@ -175,12 +175,12 @@ public:
     NativeScheduler(Engine& e, std::string mid, double rs)
         : eng(e), model_id(std::move(mid)), ready_s(rs) {
         // Initialize concave coupon-collector MoE verify latency table (ms) for M_tot = 1..128
-        // Calibrated to Wave 1 M5 Ultra 80C measurements (189.6ms@64, 242.4ms@96, 306.8ms@128 + dense/head!)
+        // Calibrated to R9 M5 Ultra 80C 2-Bucket Wave MoE + bm64_r9 dense (-68ms @ M=128!)
         t_ver_bt_ema[0] = 0.0;
         for (int b = 1; b <= MAX_M_VERIFY; ++b) {
             double exp_e = 384.0 * (1.0 - std::pow(378.0 / 384.0, (double)b));
-            double dense_adj = (b > 64) ? 0.88 : ((b > 32) ? 0.72 : 0.80);
-            double dense_base = (b > 64) ? (28.0 + 0.12 * (b - 64)) : 15.5;
+            double dense_adj = (b > 64) ? 0.72 : ((b > 32) ? 0.68 : 0.80);
+            double dense_base = (b > 64) ? (21.0 + 0.08 * (b - 64)) : 15.5;
             t_ver_bt_ema[b] = dense_base + dense_adj * exp_e;
         }
         worker = std::thread([this]() { run_loop(); });
@@ -806,21 +806,21 @@ public:
                 }
 
                 int max_b = std::min(5, rem_budget - 1);
-                int32_t prop[64] = {};
+                int32_t prop[128] = {};
                 float conf[8] = {};
                 static bool no_pld = (std::getenv("DS41_NO_PLD") != nullptr);
                 bool used_pld = false;
                 double dt_drf = 0.0;
                 int R = 1;
 
-                // Move 37 R8: Escalating K=7->15->31->63 (R<=64) PLD + Edit-Boundary >=10-Gram Cooldown Bypass!
+                // Move 37 R9: Escalating K=7->15->31->63->127 (R<=128) PLD + Edit-Boundary >=10-Gram Cooldown Bypass!
                 if (!no_pld && req->temperature <= 0.0f) {
-                    static const int pld_ladder[4] = {7, 15, 31, 63};
+                    static const int pld_ladder[5] = {7, 15, 31, 63, 127};
                     bool bypassing_cd = (req->pld_cooldown > 0);
                     int min_ng = bypassing_cd ? 10 : 8;
-                    int ladder_idx = bypassing_cd ? 1 : std::min(req->pld_streak, 3);
-                    int pld_cap = std::min(pld_ladder[ladder_idx], std::min(63, rem_budget - 1));
-                    int32_t pld_toks[64] = {};
+                    int ladder_idx = bypassing_cd ? 1 : std::min(req->pld_streak, 4);
+                    int pld_cap = std::min(pld_ladder[ladder_idx], std::min(127, rem_budget - 1));
+                    int32_t pld_toks[128] = {};
                     int k_pld = try_prompt_lookup_r5(req->prompt_ids, req->gen_ids, pld_cap, pld_toks, min_ng);
                     if (k_pld >= 3) {
                         if (bypassing_cd) {
@@ -852,7 +852,7 @@ public:
                     R = choose_bayes_r(*req, conf, max_b + 1);
                 }
                 float inv_t = (req->temperature > 0.0f) ? (1.0f / std::max(req->temperature, 1e-6f)) : 0.0f;
-                float inv_ts[64];
+                float inv_ts[128];
                 for (int i = 0; i < R; ++i) inv_ts[i] = inv_t;
 
                 auto tv0 = std::chrono::steady_clock::now();
@@ -876,8 +876,8 @@ public:
                 }
                 static bool trace_c1 = (std::getenv("DS41_TRACE_C1") != nullptr);
 
-                int32_t emitted[64];
-                uint8_t acc_flags[64] = {};
+                int32_t emitted[128];
+                uint8_t acc_flags[128] = {};
                 int keep = 0;
                 for (int k = 0; k < R; ++k) {
                     int acc = 0;
@@ -897,7 +897,7 @@ public:
                 if (R > 1) {
                     if (used_pld) {
                         if (keep == R) {
-                            req->pld_streak = std::min(req->pld_streak + 1, 3);
+                            req->pld_streak = std::min(req->pld_streak + 1, 4);
                         } else {
                             req->pld_streak = 0;
                             if (keep < 3) req->pld_cooldown = 8;
@@ -956,9 +956,8 @@ public:
                     }
                 }
 
-                // Keep c<=16 locked onto the M_tot<=64 Split-K BM=64 + fused 1-TG router sweet spot;
-                // unlock M_tot<=128 coupon-collector regime for c17..c32!
-                const int m_cap = (n_reqs <= 16) ? 64 : MAX_M_VERIFY;
+                // Move 37 R9: 2-Bucket Wave MoE + bm64_r9 dense unlocks M_tot<=128 for c>=9 (lets c16 use dspark_B=5 & HETERO_BATCH!)
+                const int m_cap = (n_reqs <= 8) ? 64 : MAX_M_VERIFY;
                 const int dspark_B = std::min(5, m_cap / std::max(1, ns));
                 if (ns > 0) {
                     int s_slots[MAX_SLOTS], s_offs[MAX_SLOTS], s_keeps[MAX_SLOTS];

@@ -40,7 +40,10 @@ build/kernels_r7.air: metal/kernels_r7.metal metal/common.metal | build
 build/kernels_r8.air: metal/kernels_r8.metal metal/common.metal | build
 	$(METAL) $(METALFLAGS) -c metal/kernels_r8.metal -o $@
 
-build/ds41.metallib: build/kernels_ds41.air build/kernels_r6.air build/kernels_r7.air build/kernels_r8.air
+build/kernels_r9.air: metal/kernels_r9.metal metal/common.metal | build
+	$(METAL) $(METALFLAGS) -c metal/kernels_r9.metal -o $@
+
+build/ds41.metallib: build/kernels_ds41.air build/kernels_r6.air build/kernels_r7.air build/kernels_r8.air build/kernels_r9.air
 	$(METALLIB) $^ -o $@
 
 build/metal_bridge.o: native/metal_bridge.mm native/metal_bridge.h | build
