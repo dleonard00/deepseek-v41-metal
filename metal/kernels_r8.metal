@@ -12,13 +12,13 @@ using namespace metal;
 struct CompStashBatchedParams {
     uint32_t n_reqs;
     uint32_t dim; // 512
-    uint32_t m_off[32];
-    uint32_t lens[32];
-    uint32_t has_carry[32];
-    uint64_t carry_kv_addr[32];
-    uint64_t carry_g_addr[32];
-    uint64_t dst_kv_addr[32];
-    uint64_t dst_g_addr[32];
+    uint32_t m_off[64];
+    uint32_t lens[64];
+    uint32_t has_carry[64];
+    uint64_t carry_kv_addr[64];
+    uint64_t carry_g_addr[64];
+    uint64_t dst_kv_addr[64];
+    uint64_t dst_g_addr[64];
 };
 
 [[max_total_threads_per_threadgroup(128)]]
@@ -55,10 +55,10 @@ kernel void ds41_comp_stash_batched_r8(
 struct CompCarryBatchedParams {
     uint32_t n_reqs;
     uint32_t dim; // 512
-    uint32_t src_row[32];
-    uint32_t active[32];
-    uint64_t carry_kv_addr[32];
-    uint64_t carry_g_addr[32];
+    uint32_t src_row[64];
+    uint32_t active[64];
+    uint64_t carry_kv_addr[64];
+    uint64_t carry_g_addr[64];
 };
 
 [[max_total_threads_per_threadgroup(128)]]

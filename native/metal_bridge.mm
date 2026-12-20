@@ -177,7 +177,7 @@ MMContext* mm_init(const char* metallib_path) {
                         err ? err.localizedDescription.UTF8String : "unknown");
                 return nullptr;
             }
-            NSArray<NSString*>* tu_files = @[@"kernels_ds41.metal", @"kernels_r6.metal", @"kernels_r7.metal", @"kernels_r8.metal", @"kernels_r9.metal"];
+            NSArray<NSString*>* tu_files = @[@"kernels_ds41.metal", @"kernels_r6.metal", @"kernels_r7.metal", @"kernels_r8.metal", @"kernels_r9.metal", @"kernels_r10.metal"];
             const size_t n_tu = tu_files.count;
             std::vector<id<MTLLibrary>> built(n_tu, nil);
             id<MTLLibrary> __strong* built_p = built.data();

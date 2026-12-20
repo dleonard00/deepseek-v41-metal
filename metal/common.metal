@@ -91,11 +91,11 @@ inline uint stripe_tile_id(uint tgid, uint num_tiles) {
     return col * q + min(col, r) + row;
 }
 
-// UltraFusion dual-die first-touch kernel
+// UltraFusion dual-die first-touch kernel (incremental start_page guard — never re-zeros loaded weights!)
 struct FirstTouchParams {
     uint64_t num_u64;
+    uint32_t start_page;
     uint32_t num_pages;
-    uint32_t num_tgs;
 };
 
 #ifndef DS41_NO_FIRST_TOUCH_KERNEL
@@ -105,7 +105,7 @@ kernel void gpu_first_touch_pages(
     uint tid                       [[thread_position_in_grid]]
 ) {
     if (tid >= p.num_pages) return;
-    uint64_t idx = (uint64_t)tid * 2048ull; // 16 KiB / 8 B = 2048 u64
+    uint64_t idx = (uint64_t)(p.start_page + tid) * 2048ull; // 16 KiB / 8 B = 2048 u64
     if (idx < p.num_u64) slab[idx] = 0ull;
 }
 #endif

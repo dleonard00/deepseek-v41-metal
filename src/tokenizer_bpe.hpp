@@ -130,7 +130,7 @@ public:
     };
     mutable std::mutex cache_mtx_;
     mutable std::list<BpeCacheEntry> lru_cache_;
-    static constexpr size_t MAX_BPE_CACHE_ENTRIES = 16u;
+    static constexpr size_t MAX_BPE_CACHE_ENTRIES = 128u;
     static constexpr size_t MAX_BPE_CACHE_BYTES   = 16ull << 20; // 16 MiB cap
     mutable size_t cache_bytes_ = 0u;
 
@@ -400,7 +400,7 @@ public:
     }
 
     std::vector<int32_t> encode(const std::string& text) const {
-        if (text.size() < 256u) return encode_uncached(text);
+        if (text.size() < 16u) return encode_uncached(text);
         const uint64_t h = fnv1a_str(text);
 
         std::vector<int32_t> out;
@@ -421,7 +421,7 @@ public:
             size_t best_tok = 0;
             auto best_it = lru_cache_.end();
             for (auto it = lru_cache_.begin(); it != lru_cache_.end(); ++it) {
-                if (it->cps.empty()) continue;
+                if (it->cps.empty() || it->text.size() < 512u) continue;
                 size_t lim = std::min(text.size(), it->text.size());
                 if (lim <= best_byte + 512u) continue;
                 // Quick prefix filter on first 64 bytes
