@@ -1,5 +1,7 @@
 # deepseek-v41-metal
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A custom bare-metal C++ and Apple Metal 4.1 (Apple's low-level GPU programming interface) inference engine and native HTTP server for **DeepSeek-V4.1-Flash**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the model at full native precision — combining 8-bit microscaling floating-point (`MXFP8`) dense layers, 4-bit microscaling (`MXFP4`) 384-expert Mixture-of-Experts layers, 16-bit brain floating-point (`BF16`) output and attention compression layers, asynchronous SSD memory-table streaming, and the built-in DSpark speculative drafter — with **100% mathematically lossless output** across the full **128K context window**.
 
 ## Performance at a Glance
@@ -121,4 +123,4 @@ This engine builds directly on open-source code, benchmarks, and research shared
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) ([the-shop/mitnc](https://github.com/the-shop/mitnc)). Model weights remain subject to their respective upstream licenses.
