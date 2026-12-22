@@ -1572,6 +1572,226 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
     }
 
     if (method == "POST" && path == "/v1/chat/completions") {
+        // DSML (<｜DSML｜ calls> / <｜DSML｜ invoke> / <｜DSML｜ parameter>) -> OpenAI tool_calls parser
+        struct ParsedToolCall {
+            std::string id;
+            std::string name;
+            std::string arguments;
+        };
+        auto is_ws_ch = [](char c) -> bool {
+            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        };
+        auto trim_str = [&](const std::string& s) -> std::string {
+            size_t a = 0, b = s.size();
+            while (a < b && is_ws_ch(s[a])) ++a;
+            while (b > a && is_ws_ch(s[b - 1])) --b;
+            return s.substr(a, b - a);
+        };
+        auto find_dsml_prefix = [](const std::string& s, size_t from, bool closing, size_t& plen) -> size_t {
+            static const std::string fw_open  = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C";
+            static const std::string fw_close = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C";
+            static const std::string as_open  = "<|DSML|";
+            static const std::string as_close = "</|DSML|";
+            const std::string& p1 = closing ? fw_close : fw_open;
+            const std::string& p2 = closing ? as_close : as_open;
+            size_t pos1 = s.find(p1, from);
+            size_t pos2 = s.find(p2, from);
+            if (pos1 != std::string::npos && (pos2 == std::string::npos || pos1 <= pos2)) {
+                plen = p1.size();
+                return pos1;
+            }
+            if (pos2 != std::string::npos) {
+                plen = p2.size();
+                return pos2;
+            }
+            plen = 0;
+            return std::string::npos;
+        };
+        auto find_dsml_tag = [&](const std::string& s, size_t from, bool closing,
+                                 const char* tag1, const char* tag2,
+                                 size_t& tag_start, size_t& attr_start, size_t& attr_end, size_t& tag_end) -> bool {
+            size_t cur = from;
+            size_t t1len = tag1 ? std::strlen(tag1) : 0;
+            size_t t2len = tag2 ? std::strlen(tag2) : 0;
+            while (cur < s.size()) {
+                size_t plen = 0;
+                size_t pos = find_dsml_prefix(s, cur, closing, plen);
+                if (pos == std::string::npos) return false;
+                size_t p = pos + plen;
+                while (p < s.size() && is_ws_ch(s[p])) ++p;
+                size_t matched_len = 0;
+                if (t1len > 0 && p + t1len <= s.size() && s.compare(p, t1len, tag1) == 0) {
+                    size_t after = p + t1len;
+                    if (after == s.size() || is_ws_ch(s[after]) || s[after] == '>' || s[after] == '/') {
+                        matched_len = t1len;
+                    }
+                }
+                if (matched_len == 0 && t2len > 0 && p + t2len <= s.size() && s.compare(p, t2len, tag2) == 0) {
+                    size_t after = p + t2len;
+                    if (after == s.size() || is_ws_ch(s[after]) || s[after] == '>' || s[after] == '/') {
+                        matched_len = t2len;
+                    }
+                }
+                if (matched_len > 0) {
+                    size_t a0 = p + matched_len;
+                    size_t q = a0;
+                    char in_q = 0;
+                    while (q < s.size()) {
+                        char c = s[q];
+                        if (in_q) {
+                            if (c == '\\' && q + 1 < s.size()) { q += 2; continue; }
+                            if (c == in_q) in_q = 0;
+                        } else {
+                            if (c == '"' || c == '\'') in_q = c;
+                            else if (c == '>') break;
+                        }
+                        ++q;
+                    }
+                    if (q < s.size() && s[q] == '>') {
+                        tag_start = pos;
+                        attr_start = a0;
+                        attr_end = q;
+                        tag_end = q + 1;
+                        return true;
+                    }
+                }
+                cur = pos + 1;
+            }
+            return false;
+        };
+        auto extract_attr = [&](const std::string& attrs, const char* key, std::string& val_out) -> bool {
+            size_t klen = std::strlen(key);
+            size_t i = 0;
+            while (i < attrs.size()) {
+                while (i < attrs.size() && is_ws_ch(attrs[i])) ++i;
+                if (i >= attrs.size()) break;
+                size_t ks = i;
+                while (i < attrs.size() && !is_ws_ch(attrs[i]) && attrs[i] != '=' && attrs[i] != '/' && attrs[i] != '>') ++i;
+                size_t ke = i;
+                while (i < attrs.size() && is_ws_ch(attrs[i])) ++i;
+                if (i < attrs.size() && attrs[i] == '=') {
+                    ++i;
+                    while (i < attrs.size() && is_ws_ch(attrs[i])) ++i;
+                    std::string v;
+                    if (i < attrs.size() && (attrs[i] == '"' || attrs[i] == '\'')) {
+                        char q = attrs[i++];
+                        while (i < attrs.size() && attrs[i] != q) {
+                            if (attrs[i] == '\\' && i + 1 < attrs.size()) { v.push_back(attrs[i + 1]); i += 2; }
+                            else { v.push_back(attrs[i++]); }
+                        }
+                        if (i < attrs.size() && attrs[i] == q) ++i;
+                    } else {
+                        while (i < attrs.size() && !is_ws_ch(attrs[i]) && attrs[i] != '>') v.push_back(attrs[i++]);
+                    }
+                    if (ke - ks == klen && attrs.compare(ks, klen, key) == 0) {
+                        val_out = std::move(v);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        auto parse_dsml_invokes = [&](const std::string& block, std::vector<ParsedToolCall>& out) {
+            size_t pos = 0;
+            size_t is0 = 0, ia0 = 0, ia1 = 0, ie0 = 0;
+            while (find_dsml_tag(block, pos, false, "invoke", nullptr, is0, ia0, ia1, ie0)) {
+                std::string fn_name;
+                extract_attr(block.substr(ia0, ia1 - ia0), "name", fn_name);
+                size_t cs0 = 0, ca0 = 0, ca1 = 0, ce0 = 0;
+                size_t body_end = block.size();
+                size_t next_pos = block.size();
+                if (find_dsml_tag(block, ie0, true, "invoke", nullptr, cs0, ca0, ca1, ce0)) {
+                    body_end = cs0;
+                    next_pos = ce0;
+                }
+                if (!fn_name.empty()) {
+                    std::string inv_body = block.substr(ie0, body_end - ie0);
+                    std::string args = "{";
+                    bool first_p = true;
+                    size_t pcur = 0;
+                    size_t ps0 = 0, pa0 = 0, pa1 = 0, pe0 = 0;
+                    while (find_dsml_tag(inv_body, pcur, false, "parameter", nullptr, ps0, pa0, pa1, pe0)) {
+                        std::string p_attrs = inv_body.substr(pa0, pa1 - pa0);
+                        std::string pname, pstr = "true";
+                        extract_attr(p_attrs, "name", pname);
+                        extract_attr(p_attrs, "string", pstr);
+                        size_t pcs0 = 0, pca0 = 0, pca1 = 0, pce0 = 0;
+                        if (!find_dsml_tag(inv_body, pe0, true, "parameter", nullptr, pcs0, pca0, pca1, pce0)) break;
+                        std::string pval = inv_body.substr(pe0, pcs0 - pe0);
+                        if (!pname.empty()) {
+                            if (!first_p) args.push_back(',');
+                            first_p = false;
+                            JsonVal::append_escaped_str(args, pname);
+                            args.push_back(':');
+                            if (pstr == "false") {
+                                std::string tv = trim_str(pval);
+                                JsonVal jv;
+                                if (!tv.empty() && JsonParser::parse(tv, jv)) {
+                                    jv.dump_to(args);
+                                } else {
+                                    JsonVal::append_escaped_str(args, pval);
+                                }
+                            } else {
+                                JsonVal::append_escaped_str(args, pval);
+                            }
+                        }
+                        pcur = pce0;
+                    }
+                    args.push_back('}');
+                    out.push_back({make_id("call_"), std::move(fn_name), std::move(args)});
+                }
+                pos = next_pos;
+            }
+        };
+        auto extract_dsml_all = [&](const std::string& raw, std::string& cleaned, std::vector<ParsedToolCall>& out) {
+            cleaned.clear();
+            out.clear();
+            size_t pos = 0;
+            size_t s0 = 0, a0 = 0, a1 = 0, e0 = 0;
+            bool found_container = false;
+            while (find_dsml_tag(raw, pos, false, "calls", "function_calls", s0, a0, a1, e0)) {
+                found_container = true;
+                cleaned.append(raw, pos, s0 - pos);
+                size_t cs0 = 0, ca0 = 0, ca1 = 0, ce0 = 0;
+                size_t bend = raw.size();
+                size_t npos = raw.size();
+                if (find_dsml_tag(raw, e0, true, "calls", "function_calls", cs0, ca0, ca1, ce0)) {
+                    bend = cs0;
+                    npos = ce0;
+                }
+                size_t before = out.size();
+                parse_dsml_invokes(raw.substr(e0, bend - e0), out);
+                if (out.size() == before) {
+                    cleaned.append(raw, s0, npos - s0);
+                }
+                pos = npos;
+            }
+            if (found_container) {
+                cleaned.append(raw, pos, raw.size() - pos);
+            } else {
+                // Fallback: bare <｜DSML｜ invoke ...> without outer calls wrapper
+                size_t cur = 0;
+                while (find_dsml_tag(raw, cur, false, "invoke", nullptr, s0, a0, a1, e0)) {
+                    cleaned.append(raw, cur, s0 - cur);
+                    size_t cs0 = 0, ca0 = 0, ca1 = 0, ce0 = 0;
+                    size_t npos = raw.size();
+                    if (find_dsml_tag(raw, e0, true, "invoke", nullptr, cs0, ca0, ca1, ce0)) {
+                        npos = ce0;
+                    }
+                    size_t before = out.size();
+                    parse_dsml_invokes(raw.substr(s0, npos - s0), out);
+                    if (out.size() == before) {
+                        cleaned.append(raw, s0, npos - s0);
+                    }
+                    cur = npos;
+                }
+                cleaned.append(raw, cur, raw.size() - cur);
+            }
+            if (!out.empty()) {
+                while (!cleaned.empty() && is_ws_ch(cleaned.back())) cleaned.pop_back();
+            }
+        };
+
         JsonVal jbody;
         if (!JsonParser::parse(body, jbody)) {
             send_json_resp(fd, 400, "Bad Request", "{\"error\":\"invalid json\"}");
@@ -1649,10 +1869,28 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
                     break;
                 }
             }
+            std::string cleaned_text;
+            std::vector<ParsedToolCall> tool_calls;
+            extract_dsml_all(text_all, cleaned_text, tool_calls);
             JsonVal msg = JsonVal::make_object();
             msg.set("role", JsonVal::make_str("assistant"));
-            msg.set("content", JsonVal::make_str(text_all));
+            msg.set("content", JsonVal::make_str(tool_calls.empty() ? text_all : cleaned_text));
             if (!think_all.empty()) msg.set("reasoning_content", JsonVal::make_str(think_all));
+            if (!tool_calls.empty()) {
+                JsonVal tc_arr = JsonVal::make_array();
+                for (const auto& tc : tool_calls) {
+                    JsonVal fn = JsonVal::make_object();
+                    fn.set("name", JsonVal::make_str(tc.name));
+                    fn.set("arguments", JsonVal::make_str(tc.arguments));
+                    JsonVal obj = JsonVal::make_object();
+                    obj.set("id", JsonVal::make_str(tc.id));
+                    obj.set("type", JsonVal::make_str("function"));
+                    obj.set("function", std::move(fn));
+                    tc_arr.push(std::move(obj));
+                }
+                msg.set("tool_calls", std::move(tc_arr));
+                finish_reason = "tool_calls";
+            }
             JsonVal ch = JsonVal::make_object();
             ch.set("index", JsonVal::make_int(0));
             ch.set("message", std::move(msg));
@@ -1678,12 +1916,97 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
             return;
         }
 
-        // Streaming SSE (zero Python, direct TCP send!)
+        // Streaming SSE (zero Python, direct TCP send, zero-latency DSML tool_call filter!)
         if (!send_sse_headers(fd)) { req->cancelled.store(true); ::close(fd); return; }
         int comp_toks = 0, cached_toks = 0;
         bool first_sent = false;
         std::string dt, dc, acc_text, frame;
         frame.reserve(512);
+        std::string dsml_pend, dsml_buf;
+        bool in_dsml = false;
+        std::vector<ParsedToolCall> stream_tcs;
+        static const std::string kDsmlFw = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C";
+        static const std::string kDsmlAs = "<|DSML|";
+        auto partial_dsml_keep = [&](const std::string& b) -> size_t {
+            size_t best = 0;
+            for (const std::string* pat : {&kDsmlFw, &kDsmlAs}) {
+                size_t maxk = std::min(b.size(), pat->size() - 1);
+                for (size_t k = maxk; k > best; --k) {
+                    if (b.compare(b.size() - k, k, *pat, 0, k) == 0) {
+                        best = k;
+                        break;
+                    }
+                }
+            }
+            return best;
+        };
+        auto filter_dsml_chunk = [&](const std::string& in_c, std::string& emit_c) {
+            emit_c.clear();
+            if (in_c.empty()) return;
+            if (in_dsml) dsml_buf += in_c;
+            else dsml_pend += in_c;
+            while (true) {
+                if (!in_dsml) {
+                    size_t plen = 0;
+                    size_t pos = find_dsml_prefix(dsml_pend, 0, false, plen);
+                    if (pos != std::string::npos) {
+                        emit_c.append(dsml_pend, 0, pos);
+                        dsml_buf.assign(dsml_pend, pos, dsml_pend.size() - pos);
+                        dsml_pend.clear();
+                        in_dsml = true;
+                        continue;
+                    }
+                    size_t keep = partial_dsml_keep(dsml_pend);
+                    if (dsml_pend.size() > keep) {
+                        emit_c.append(dsml_pend, 0, dsml_pend.size() - keep);
+                        dsml_pend.erase(0, dsml_pend.size() - keep);
+                    }
+                    break;
+                } else {
+                    size_t cs0 = 0, ca0 = 0, ca1 = 0, ce0 = 0;
+                    if (find_dsml_tag(dsml_buf, 0, true, "calls", "function_calls", cs0, ca0, ca1, ce0)) {
+                        size_t before = stream_tcs.size();
+                        parse_dsml_invokes(dsml_buf.substr(0, ce0), stream_tcs);
+                        if (stream_tcs.size() == before) {
+                            emit_c.append(dsml_buf, 0, ce0);
+                        }
+                        dsml_pend.assign(dsml_buf, ce0, dsml_buf.size() - ce0);
+                        dsml_buf.clear();
+                        in_dsml = false;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        };
+        auto send_delta_frame = [&](const std::string& r_txt, const std::string& c_txt) -> bool {
+            if (first_sent && r_txt.empty() && c_txt.empty()) return true;
+            frame.clear();
+            frame += "data: {\"id\":\""; frame += req_id;
+            frame += "\",\"object\":\"chat.completion.chunk\",\"created\":";
+            frame += std::to_string(created);
+            frame += ",\"model\":\""; frame += sched.model_id;
+            frame += "\",\"choices\":[{\"index\":0,\"delta\":{";
+            bool need_comma = false;
+            if (!first_sent) {
+                frame += "\"role\":\"assistant\"";
+                first_sent = true;
+                need_comma = true;
+            }
+            if (!r_txt.empty()) {
+                if (need_comma) frame.push_back(',');
+                frame += "\"reasoning_content\":";
+                JsonVal::append_escaped_str(frame, r_txt);
+                need_comma = true;
+            }
+            if (!c_txt.empty()) {
+                if (need_comma) frame.push_back(',');
+                frame += "\"content\":";
+                JsonVal::append_escaped_str(frame, c_txt);
+            }
+            frame += "},\"finish_reason\":null}]}\n\n";
+            return send_all(fd, frame.data(), frame.size());
+        };
         TokenEvent ev;
         while (req->pop_event(ev)) {
             if (ev.is_error) {
@@ -1704,38 +2027,54 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
                     req->cancelled.store(true);
                 }
             }
-            if (!first_sent || !dt.empty() || !dc.empty()) {
-                frame.clear();
-                frame += "data: {\"id\":\""; frame += req_id;
-                frame += "\",\"object\":\"chat.completion.chunk\",\"created\":";
-                frame += std::to_string(created);
-                frame += ",\"model\":\""; frame += sched.model_id;
-                frame += "\",\"choices\":[{\"index\":0,\"delta\":{";
-                bool need_comma = false;
-                if (!first_sent) {
-                    frame += "\"role\":\"assistant\"";
-                    first_sent = true;
-                    need_comma = true;
-                }
-                if (!dt.empty()) {
-                    if (need_comma) frame.push_back(',');
-                    frame += "\"reasoning_content\":";
-                    JsonVal::append_escaped_str(frame, dt);
-                    need_comma = true;
-                }
-                if (!dc.empty()) {
-                    if (need_comma) frame.push_back(',');
-                    frame += "\"content\":";
-                    JsonVal::append_escaped_str(frame, dc);
-                }
-                frame += "},\"finish_reason\":null}]}\n\n";
-                if (!send_all(fd, frame.data(), frame.size())) {
+            std::string emit_c;
+            if (!dc.empty()) filter_dsml_chunk(dc, emit_c);
+            if (!dt.empty() || !emit_c.empty() || (!first_sent && !in_dsml && dsml_pend.empty())) {
+                if (!send_delta_frame(dt, emit_c)) {
                     req->cancelled.store(true);
                     break;
                 }
             }
             if (ev.finish_reason != 0) {
+                std::string tail_c;
+                if (!dsml_pend.empty()) { tail_c += dsml_pend; dsml_pend.clear(); }
+                if (in_dsml && !dsml_buf.empty()) {
+                    size_t before = stream_tcs.size();
+                    parse_dsml_invokes(dsml_buf, stream_tcs);
+                    if (stream_tcs.size() == before) tail_c += dsml_buf;
+                    dsml_buf.clear();
+                    in_dsml = false;
+                }
+                if (!tail_c.empty()) {
+                    if (!send_delta_frame("", tail_c)) break;
+                }
                 const char* fr = (ev.finish_reason == 1) ? "stop" : "length";
+                if (!stream_tcs.empty()) {
+                    fr = "tool_calls";
+                    frame.clear();
+                    frame += "data: {\"id\":\""; frame += req_id;
+                    frame += "\",\"object\":\"chat.completion.chunk\",\"created\":";
+                    frame += std::to_string(created);
+                    frame += ",\"model\":\""; frame += sched.model_id;
+                    frame += "\",\"choices\":[{\"index\":0,\"delta\":{";
+                    if (!first_sent) {
+                        frame += "\"role\":\"assistant\",";
+                        first_sent = true;
+                    }
+                    frame += "\"tool_calls\":[";
+                    for (size_t i = 0; i < stream_tcs.size(); ++i) {
+                        if (i > 0) frame.push_back(',');
+                        frame += "{\"index\":"; frame += std::to_string(i);
+                        frame += ",\"id\":"; JsonVal::append_escaped_str(frame, stream_tcs[i].id);
+                        frame += ",\"type\":\"function\",\"function\":{\"name\":";
+                        JsonVal::append_escaped_str(frame, stream_tcs[i].name);
+                        frame += ",\"arguments\":";
+                        JsonVal::append_escaped_str(frame, stream_tcs[i].arguments);
+                        frame += "}}";
+                    }
+                    frame += "]},\"finish_reason\":null}]}\n\n";
+                    if (!send_all(fd, frame.data(), frame.size())) break;
+                }
                 frame.clear();
                 frame += "data: {\"id\":\""; frame += req_id;
                 frame += "\",\"object\":\"chat.completion.chunk\",\"created\":";
