@@ -14,11 +14,11 @@ All benchmarks were measured end-to-end over the live HTTP server on a single Ap
 | --- | ---: | ---: | --- |
 | **Thinking Mode (temperature 0.6)** | 42.4 tokens/s | **85.3 tokens/s** | **2.0x faster** |
 | **Single-User Peak (temperature 0.0 / 0.6)** | 109.1 / 98.5 tokens/s | **107.5 / 103.7 tokens/s** | **100% lossless exact match** |
-| **Code & Verbatim File Editing** | 109.1 tokens/s *(single-user peak)* | **162.9 / 293.2 tokens/s** | **Up to 2.7x faster (6.65x base)** |
-| **Multi-User Peak (64 Simultaneous Users)** | 100.7 tokens/s *(4-user max tested)* | **545.7 end-to-end / 656.3 combined** | **5.4x higher throughput** |
-| **Prompt Reading (4K / 16K / 32K / 128K)** | 2,572.3 *(4K; 16K recall failed)* | **3,636.8 / 4,314.2 / 4,349.2 / 3,976.0 tokens/s** | **+41% at 4K; 3/3 16K & 128K recall pass** |
-| **Exact Repeat Prompt Latency (4K / 16K / 128K)** | 266.5 ms *(4K)* | **0.48 ms / 0.60 ms / 2.47 ms** | **555x faster at 4K (12,862x vs cold 128K)** |
-| **Edited-Tail Prompt Latency (4K / 128K)** | — | **48.1 ms / 53.3 ms** | **596x faster than cold 128K** |
+| **Code & Verbatim File Editing** | 43.2 tokens/s *(31.6 e2e)* | **162.9 / 293.2 tokens/s** | **3.8x–6.8x faster** |
+| **Multi-User Peak (64 Simultaneous Users)** | 119.0 end-to-end / 259.4 combined | **545.7 end-to-end / 656.3 combined** | **4.6x end-to-end / 2.5x combined** |
+| **Prompt Reading (4K / 16K / 128K; +32K)** | 4,193.3 / 4,851.6 / 5,031.2 tokens/s | **3,636.8 / 4,314.2 / 3,976.0 tokens/s** *(4,349.2 at 32K)* | **0.79x–0.89x cold; 3/3 16K & 128K recall pass** |
+| **Exact Repeat Prompt Latency (4K / 16K / 128K)** | 19.7 ms / 20.0 ms / 22.2 ms | **0.48 ms / 0.60 ms / 2.47 ms** | **41x / 33x / 9.0x faster** (12,862x vs cold 128K) |
+| **Edited-Tail Prompt Latency (4K / 128K)** | 264.3 ms / 301.6 ms | **48.1 ms / 53.3 ms** | **5.5x / 5.7x faster** (596x vs cold 128K) |
 | **Cold Start / Memory Usage** | 28.3 s / 99.4 GB | **23.0 s / 294.4 GB (0 MB swap)** | **19% faster start; full 64-user cache** |
 
 ## What This Engine Accomplishes
@@ -35,6 +35,15 @@ All benchmarks were measured end-to-end over the live HTTP server on a single Ap
 - **Elastic 64-User Continuous Batching:** Instead of reserving massive 128K memory buffers for every slot, the engine allocates 4 eager 128K slots alongside 12 on-demand 16K slots and 48 compact 4K slots. Combined with batched ragged GPU kernels and parallel multi-threaded sampling, this unlocks **545.7 tokens/s** end-to-end (**656.3 tokens/s** combined) across 64 simultaneous users at virtually zero extra memory cost.
 - **Lossless Speculative & Prompt-Lookup Decoding:** DeepSeek-V4.1-Flash's built-in **DSpark** (a lightweight draft model that predicts multiple upcoming tokens in parallel) is paired with dynamic confidence-based depth pruning and escalating prompt-lookup decoding (matching repeated text spans up to 127 tokens long). Every drafted token is verified mathematically by the full model, reaching **293.2 tokens/s** on verbatim file edits with 100% identical output.
 - **Overlapped Asynchronous SSD Engram Streaming:** DeepSeek's large Engram lookup tables stream directly from SSD with OS page-cache bypass, RAM-resident scaling factors (cutting disk operations in half), a scan-resistant 8-way row cache, and chained asynchronous prefetching that hides disk reads behind GPU compute.
+
+## Quality & Accuracy (gBench)
+
+Evaluated end-to-end over the live HTTP server with `gBench` (`--eval-limit 10`):
+
+- **Golden Set Gate:** **PASS 14/14** (100% pass across deterministic sanity, chat-template leak checks, structured JSON, and tool calling).
+- **Tier 2 Benchmark Suite (`8/8` text suites):** **58.7%** raw overall → **69.9%** nuanced adjusted overall (**+11.2 pts** after spirit-of-the-test formatting audit).
+- **Standout Suites:** `SEAL-Tools` **94.3%**, `MMLU-Redux` **90.0%**, `AMC/AIME` **80.0%** (`Multilingual MMLU` 70.0%, `MedXpertQA` 60.0%, `GSM8K` 60.0%).
+- **Tool Calling & Chat Templates:** Structured OpenAI `tool_calls` (streaming and non-streaming) and `role: "tool"` / chat-template handling are verified live over HTTP.
 
 ## Development Methodology
 

@@ -55,40 +55,40 @@
   <text x="779.0" y="144" class="font badge-txt">2.0x faster</text>
   <rect x="16" y="180" width="828" height="70" rx="8" fill="#161f2e" fill-opacity="0.55"/>
   <text x="28" y="208" class="font row-label">Code &amp; File Editing</text>
-  <text x="28" y="226" class="font row-sub">Verbatim edits vs stock peak</text>
+  <text x="28" y="226" class="font row-sub">Verbatim edits (lossless)</text>
   <rect x="256" y="193" width="328" height="15" rx="4" fill="#1e293b"/>
   <rect x="256" y="216" width="328" height="18" rx="4" fill="#1e293b"/>
-  <rect x="256" y="193" width="122.1" height="15" rx="4" fill="url(#baseGrad)"/>
-  <text x="598" y="205" class="font val-base">109.1 tokens/s</text>
+  <rect x="256" y="193" width="48.3" height="15" rx="4" fill="url(#baseGrad)"/>
+  <text x="598" y="205" class="font val-base">43.2 tokens/s</text>
   <rect x="256" y="216" width="328.0" height="18" rx="4" fill="url(#accentGrad)"/>
   <text x="598" y="229" class="font val-curr">293.2 tokens/s</text>
   <rect x="724" y="200" width="110" height="28" rx="14" fill="url(#badgeGrad)" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="779.0" y="218" class="font badge-txt">2.7x faster</text>
+  <text x="779.0" y="218" class="font badge-txt">6.8x faster</text>
   <text x="28" y="282" class="font row-label">Multi-User Peak (64 Users)</text>
-  <text x="28" y="300" class="font row-sub">End-to-end (4 vs 64 users)</text>
+  <text x="28" y="300" class="font row-sub">End-to-end (64 vs 64 users)</text>
   <rect x="256" y="267" width="328" height="15" rx="4" fill="#1e293b"/>
   <rect x="256" y="290" width="328" height="18" rx="4" fill="#1e293b"/>
-  <rect x="256" y="267" width="60.5" height="15" rx="4" fill="url(#baseGrad)"/>
-  <text x="598" y="279" class="font val-base">100.7 tokens/s</text>
+  <rect x="256" y="267" width="71.5" height="15" rx="4" fill="url(#baseGrad)"/>
+  <text x="598" y="279" class="font val-base">119.0 tokens/s</text>
   <rect x="256" y="290" width="328.0" height="18" rx="4" fill="url(#accentGrad)"/>
   <text x="598" y="303" class="font val-curr">545.7 tokens/s</text>
   <rect x="724" y="274" width="110" height="28" rx="14" fill="url(#badgeGrad)" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="779.0" y="292" class="font badge-txt">5.4x faster</text>
+  <text x="779.0" y="292" class="font badge-txt">4.6x faster</text>
   <rect x="16" y="328" width="828" height="70" rx="8" fill="#161f2e" fill-opacity="0.55"/>
   <text x="28" y="356" class="font row-label">Prompt Reading (4K)</text>
   <text x="28" y="374" class="font row-sub">Cold input processing</text>
   <rect x="256" y="341" width="328" height="15" rx="4" fill="#1e293b"/>
   <rect x="256" y="364" width="328" height="18" rx="4" fill="#1e293b"/>
-  <rect x="256" y="341" width="232.0" height="15" rx="4" fill="url(#baseGrad)"/>
-  <text x="598" y="353" class="font val-base">2,572 tokens/s</text>
-  <rect x="256" y="364" width="328.0" height="18" rx="4" fill="url(#accentGrad)"/>
+  <rect x="256" y="341" width="328.0" height="15" rx="4" fill="url(#baseGrad)"/>
+  <text x="598" y="353" class="font val-base">4,193 tokens/s</text>
+  <rect x="256" y="364" width="284.5" height="18" rx="4" fill="url(#accentGrad)"/>
   <text x="598" y="377" class="font val-curr">3,637 tokens/s</text>
-  <rect x="724" y="348" width="110" height="28" rx="14" fill="url(#badgeGrad)" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="779.0" y="366" class="font badge-txt">+41% faster</text>
+  <rect x="724" y="348" width="110" height="28" rx="14" fill="#1e293b" stroke="#475569" stroke-opacity="0.7" stroke-width="1"/>
+  <text x="779.0" y="366" class="font badge-txt" style="fill: #cbd5e1;">0.87x cold</text>
   <line x1="28" y1="412" x2="832" y2="412" stroke="#1e293b" stroke-width="1"/>
   <rect x="28.0" y="426" width="192.0" height="52" rx="8" fill="#161f2e" stroke="#263244" stroke-width="1"/>
   <text x="40.0" y="446" class="font stat-lbl">REPEAT PROMPT LATENCY</text>
-  <text x="40.0" y="466" class="font stat-val">0.48 ms (555x)</text>
+  <text x="40.0" y="466" class="font stat-val">0.48 ms (41x)</text>
   <rect x="232.0" y="426" width="192.0" height="52" rx="8" fill="#161f2e" stroke="#263244" stroke-width="1"/>
   <text x="244.0" y="446" class="font stat-lbl">MEMORY USAGE</text>
   <text x="244.0" y="466" class="font stat-val">294.4 GB (0 swap)</text>
