@@ -1072,7 +1072,38 @@ def build_app(model_dir: Path, dylib_path: Path, metallib_path: Path, model_id: 
             kwargs["tools"] = body["tools"]
         kwargs.update(ctk)
 
-        rendered = tok.apply_chat_template(messages, **kwargs)
+        norm_messages: List[Dict[str, Any]] = []
+        for m in messages:
+            if isinstance(m, dict) and isinstance(m.get("tool_calls"), list):
+                nm = dict(m)
+                norm_tcs = []
+                for tc in m["tool_calls"]:
+                    if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                        ntc = dict(tc)
+                        nfn = dict(tc["function"])
+                        raw_args = nfn.get("arguments")
+                        if isinstance(raw_args, str):
+                            s = raw_args.strip()
+                            if not s:
+                                nfn["arguments"] = {}
+                            else:
+                                try:
+                                    parsed = json.loads(s)
+                                    nfn["arguments"] = parsed if isinstance(parsed, dict) else {"arguments": parsed}
+                                except Exception:
+                                    nfn["arguments"] = {"raw": raw_args}
+                        elif raw_args is None:
+                            nfn["arguments"] = {}
+                        ntc["function"] = nfn
+                        norm_tcs.append(ntc)
+                    else:
+                        norm_tcs.append(tc)
+                nm["tool_calls"] = norm_tcs
+                norm_messages.append(nm)
+            else:
+                norm_messages.append(m)
+
+        rendered = tok.apply_chat_template(norm_messages, **kwargs)
         ids = tok.encode(rendered, add_special_tokens=False)
         start_in_thinking = rendered.endswith("<think>")
         return ids, start_in_thinking

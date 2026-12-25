@@ -16,6 +16,7 @@ import argparse
 import itertools
 import json
 import os
+import resource
 import select
 import signal
 import socket
@@ -25,6 +26,18 @@ import time
 import traceback
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+
+if __name__ == "__main__":
+    # Close any file descriptors inherited from the parent C++ HTTP server
+    # (e.g. listening sockets or active client TCP sockets whose open FDs would
+    # otherwise prevent TCP FIN on streaming responses!). Must run BEFORE
+    # importing MLX/Metal so we never close Metal device FDs.
+    try:
+        _soft_nofile, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        _max_fd = min(max(int(_soft_nofile), 256), 65536)
+    except Exception:
+        _max_fd = 4096
+    os.closerange(3, _max_fd)
 
 import mlx.core as mx
 import numpy as np

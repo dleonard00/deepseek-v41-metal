@@ -896,9 +896,58 @@ def parse_request_payload(
                     if "text" in part:
                         new_parts.append({"type": "text", "text": str(part["text"])})
             new_msg["content"] = new_parts
+        if "tool_calls" in new_msg:
+            new_msg["tool_calls"] = _normalize_tool_calls(new_msg["tool_calls"])
         canonical_messages.append(new_msg)
 
     return canonical_messages, images, videos, audios, meta
+
+
+def _normalize_tool_call_arguments(raw_args: Any) -> Dict[str, Any]:
+    """Ensure tool call `function.arguments` is a mapping for Jinja chat templates.
+
+    OpenAI Chat Completions encodes `tool_calls[].function.arguments` as a JSON
+    string, whereas HuggingFace Jinja templates (including DeepSeek-V4.1, Qwen,
+    Gemma 4, Inkling-2, MiMo) expect a dict/mapping and may raise TemplateError
+    on raw strings or double-encode them.
+    """
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return {}
+        try:
+            parsed = json.loads(s)
+        except Exception:
+            return {"raw": raw_args}
+        if isinstance(parsed, dict):
+            return parsed
+        return {"arguments": parsed}
+    return {"arguments": raw_args}
+
+
+def _normalize_tool_calls(tool_calls: Any) -> Any:
+    if not isinstance(tool_calls, list):
+        return tool_calls
+    out: List[Any] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            out.append(tc)
+            continue
+        new_tc = dict(tc)
+        fn = new_tc.get("function")
+        if isinstance(fn, dict):
+            new_fn = dict(fn)
+            if "arguments" in new_fn:
+                new_fn["arguments"] = _normalize_tool_call_arguments(new_fn["arguments"])
+            new_tc["function"] = new_fn
+        elif "arguments" in new_tc:
+            new_tc["arguments"] = _normalize_tool_call_arguments(new_tc["arguments"])
+        out.append(new_tc)
+    return out
 
 
 def detect_in_thinking(rendered_prompt: str) -> bool:
