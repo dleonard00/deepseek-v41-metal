@@ -521,7 +521,7 @@ kernel void ds41_dequant_idx_k_bf16(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid   [[thread_index_in_threadgroup]])
 {
-    uint row = tgid.y;
+    uint row = tgid.x;
     if (row >= p.n_rows) return;
     uint g = tid >> 3u;
     uint q = tid & 7u;

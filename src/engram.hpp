@@ -687,13 +687,18 @@ struct EngramEngine {
     }
 
     void compute_hashes(const int32_t* ids, int L, const int64_t hist_in[3],
-                        int64_t* out_hashes_t0, int64_t* out_hashes_t1, int64_t hist_out[3]) const {
+                        int64_t* out_hashes_t0, int64_t* out_hashes_t1, int64_t hist_out[3],
+                        const uint8_t* image_mask = nullptr) const {
         std::vector<int64_t> joined(DEPTH + L);
         for (int i = 0; i < DEPTH; ++i) joined[i] = hist_in[i];
         int vlen = (int)token_map.size();
         for (int i = 0; i < L; ++i) {
-            int tid = ids[i];
-            joined[DEPTH + i] = (tid >= 0 && tid < vlen) ? (int64_t)token_map[tid] : pad_id;
+            if (image_mask && image_mask[i] != 0) {
+                joined[DEPTH + i] = -1; // DEAD token (image span — blocks n-gram lookback!)
+            } else {
+                int tid = ids[i];
+                joined[DEPTH + i] = (tid >= 0 && tid < vlen) ? (int64_t)token_map[tid] : pad_id;
+            }
         }
         for (int i = 0; i < DEPTH; ++i) hist_out[i] = joined[L + i];
 

@@ -2,7 +2,7 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-A custom bare-metal C++ and Apple Metal 4.1 (Apple's low-level GPU programming interface) inference engine and native HTTP server for **DeepSeek-V4.1-Flash**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the model at full native precision — combining 8-bit microscaling floating-point (`MXFP8`) dense layers, 4-bit microscaling (`MXFP4`) 384-expert Mixture-of-Experts layers, 16-bit brain floating-point (`BF16`) output and attention compression layers, asynchronous SSD memory-table streaming, and the built-in DSpark speculative drafter — with **100% mathematically lossless output** across the full **128K context window**.
+A custom bare-metal C++ and Apple Metal 4.1 (Apple's low-level GPU programming interface) inference engine and native HTTP server for **DeepSeek-V4.1-Flash**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the model at full native precision — combining 8-bit microscaling floating-point (`MXFP8`) dense layers, 4-bit microscaling (`MXFP4`) 384-expert Mixture-of-Experts layers, 16-bit brain floating-point (`BF16`) output and attention compression layers, asynchronous SSD memory-table streaming, and the built-in DSpark speculative drafter — with **100% mathematically lossless output** across the full **256K (`262,144`-token) context window** and **multi-image vision (`image_url`)** support.
 
 ## Performance at a Glance
 
@@ -16,23 +16,28 @@ All benchmarks were measured end-to-end over the live HTTP server on a single Ap
 | **Single-User Peak (temperature 0.0 / 0.6)** | 109.1 / 98.5 tokens/s | **107.5 / 103.7 tokens/s** | **100% lossless exact match** |
 | **Code & Verbatim File Editing** | 43.2 tokens/s *(31.6 e2e)* | **162.9 / 293.2 tokens/s** | **3.8x–6.8x faster** |
 | **Multi-User Peak (64 Simultaneous Users)** | 119.0 end-to-end / 259.4 combined | **545.7 end-to-end / 656.3 combined** | **4.6x end-to-end / 2.5x combined** |
-| **Prompt Reading (4K / 16K / 128K; +32K)** | 4,193.3 / 4,851.6 / 5,031.2 tokens/s | **3,636.8 / 4,314.2 / 3,976.0 tokens/s** *(4,349.2 at 32K)* | **0.79x–0.89x cold; 3/3 16K & 128K recall pass** |
+| **Prompt Reading (4K / 16K / 128K; +252K)** | 4,193.3 / 4,851.6 / 5,031.2 tokens/s | **3,636.8 / 4,314.2 / 3,976.0 tokens/s** *(3,831.2 at 252K)* | **252K Needle PASS; 3/3 16K & 128K recall** |
 | **Exact Repeat Prompt Latency (4K / 16K / 128K)** | 19.7 ms / 20.0 ms / 22.2 ms | **0.48 ms / 0.60 ms / 2.47 ms** | **41x / 33x / 9.0x faster** (12,862x vs cold 128K) |
 | **Edited-Tail Prompt Latency (4K / 128K)** | 264.3 ms / 301.6 ms | **48.1 ms / 53.3 ms** | **5.5x / 5.7x faster** (596x vs cold 128K) |
-| **Cold Start / Memory Usage** | 28.3 s / 99.4 GB | **23.0 s / 294.4 GB (0 MB swap)** | **19% faster start; full 64-user cache** |
+| **Multi-Image Vision (`image_url`)** | Built-in Python | **Lazy MLX Sidecar (10-image verified)** | **0 ms boot / 0 GiB text-only RSS; 296.1 GiB peak combined** |
+| **Cold Start / Memory Usage** | 28.3 s / 99.4 GB | **23.0 s / 294.4 GiB cold · 296.1 GiB peak (0.00 MB swap)** | **19% faster start; 256K + 64-user cache + vision** |
+
+Upgrading from 128K text-only to **262,144 context + multi-image vision** preserved short-context speed with zero regression (**99.3%** single-user decode with **3/3 bit-exact SHA-256** parity, **96.1–99.6%** across 4–32 concurrent users).
 
 ## What This Engine Accomplishes
 
-- **Full-Precision 128K Inference on One Mac:** Fits the entire lossless DeepSeek-V4.1-Flash model plus 64 simultaneous user slots inside **294.4 GB** of unified memory on a single 512 GB M5 Ultra Mac Studio with **0 MB swap**, **zero GPU errors**, and no system-level `sysctl` overrides required.
-- **100% Mathematically Lossless Output:** Produces bit-identical deterministic output across single-user, multi-user, speculative decoding, and prompt-lookup paths, alongside exact stochastic rejection sampling at non-zero temperatures and verified 16K and 128K Needle-in-a-Haystack recall.
-- **Instant Warm Responses & Sub-60 ms 128K Edits:** Serves repeated prompts in **0.48 ms** (4K) to **2.47 ms** (128K), and reprocesses small edits at the end of a 128K conversation in **53.3 ms**.
-- **Drop-In API Server Without Python Overhead:** Ships with a native C++ HTTP server supporting OpenAI (`/v1/chat/completions`, `/v1/completions`) and Anthropic (`/v1/messages`) streaming and non-streaming endpoints, plus runtime Metal 4.1 compilation when Xcode is not installed.
+- **Full-Precision 256K Inference on One Mac:** Fits the entire lossless DeepSeek-V4.1-Flash model across the full **`262,144`-token (256K)** context window plus 64 simultaneous user slots inside **294.4 GiB** cold memory (**296.1 GiB** peak combined with the vision sidecar) on a single 512 GB M5 Ultra Mac Studio with **0.00 MB swap**, **zero GPU errors**, and no system-level `sysctl` overrides required.
+- **100% Mathematically Lossless Output & 256K Recall:** Produces bit-identical deterministic output across single-user, multi-user, speculative decoding, and prompt-lookup paths, alongside exact stochastic rejection sampling at non-zero temperatures and verified **16K, 128K, and 252K Needle-in-a-Haystack** recall (**3,831 tokens/s** cold prefill at 252K).
+- **Multi-Image Vision with Zero Text-Only Overhead:** Supports single- and multi-image `image_url` inputs (verified up to **10 images** per request) over OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`, including vision + tool calling and vision + reasoning. Powered by a vendored lazy persistent MLX multimodal sidecar (`mm_sidecar/`) that starts only on the first image request — adding **0 ms** boot latency, **0 GiB** cold RSS, and **0%** decode slowdown on text-only prompts.
+- **Instant Warm Responses & Sub-60 ms Long-Context Edits:** Serves repeated prompts in **0.48 ms** (4K) to **2.47 ms** (128K), and reprocesses small edits at the end of a 128K conversation in **53.3 ms**.
+- **Drop-In API Server Without Python Overhead:** Ships with a native C++ HTTP server supporting OpenAI (`/v1/chat/completions`, `/v1/completions`) and Anthropic (`/v1/messages`) streaming and non-streaming endpoints, SSE keepalives during long prefills, and runtime Metal 4.1 compilation when Xcode is not installed.
 
 ## How We Achieved These Improvements
 
 - **Native C++ HTTP & Tokenization Pipeline:** Moving HTTP handling, streaming responses, and tokenization out of Python into C++ eliminated interpreter overhead on the hot path. A two-level prefix tokenizer cache and a deferred post-first-token exact-repeat cache cut repeat-prompt time to first token down to **0.48–2.47 ms** with zero GPU dispatches before the first token is sent.
 - **Custom Apple M5 Matrix-Accelerated Kernels:** We wrote dedicated Metal 4.1 compute kernels tailored to the M5 Ultra's 80-core GPU and on-chip threadgroup memory limits. Register-cached native 4-bit compressed-state FlashAttention, fused Hyper-Connection mixing, low-memory dense matrix multiplication, and dynamic multi-bucket Mixture-of-Experts routing keep all 80 GPU cores busy without spilling registers or wasting memory bandwidth.
-- **Elastic 64-User Continuous Batching:** Instead of reserving massive 128K memory buffers for every slot, the engine allocates 4 eager 128K slots alongside 12 on-demand 16K slots and 48 compact 4K slots. Combined with batched ragged GPU kernels and parallel multi-threaded sampling, this unlocks **545.7 tokens/s** end-to-end (**656.3 tokens/s** combined) across 64 simultaneous users at virtually zero extra memory cost.
+- **Elastic 256K / 64-User Continuous Batching:** Instead of reserving massive 256K memory buffers for every slot, the engine pairs eager **262,144-token** full-context slots (backed by YaRN scaling and a 262K direct sparse indexer) with on-demand 16K and compact 4K tiers. Combined with batched ragged GPU kernels and parallel multi-threaded sampling, this unlocks **545.7 tokens/s** end-to-end (**656.3 tokens/s** combined) across 64 simultaneous users at **294.4 GiB** cold memory and **0.00 MB swap**.
+- **Zero-Overhead Lazy Vision Sidecar & Native VL Prefill:** Text-only prompts never touch Python. On the first multimodal request, the vendored `mm_sidecar/` process spawns lazily, runs the MLX vision encoder, and returns BF16 soft embeddings over a Unix socket and unlinked shared memory. During Metal prefill, vision embeddings scatter into the residual stream with DeepSeek-V4.1's native vision MoE router biases (`ffn.gate.bias_vl`) and vision-masked Engram lookups (`~image_mask`), leaving the text decode loop 100% untouched.
 - **Lossless Speculative & Prompt-Lookup Decoding:** DeepSeek-V4.1-Flash's built-in **DSpark** (a lightweight draft model that predicts multiple upcoming tokens in parallel) is paired with dynamic confidence-based depth pruning and escalating prompt-lookup decoding (matching repeated text spans up to 127 tokens long). Every drafted token is verified mathematically by the full model, reaching **293.2 tokens/s** on verbatim file edits with 100% identical output.
 - **Overlapped Asynchronous SSD Engram Streaming:** DeepSeek's large Engram lookup tables stream directly from SSD with OS page-cache bypass, RAM-resident scaling factors (cutting disk operations in half), a scan-resistant 8-way row cache, and chained asynchronous prefetching that hides disk reads behind GPU compute.
 
@@ -77,6 +82,9 @@ make -j8
 # Create an isolated Python environment with uv
 uv sync
 
+# Optional: install the vendored multimodal sidecar environment for vision (image_url) support
+(cd mm_sidecar && uv sync)
+
 # Start the background server (default port 8118)
 MODEL_DIR="$HOME/models/deepseek/DeepSeek-V4.1-Flash-1214-MLX-Lossless" ./start.sh start
 ./start.sh status
@@ -115,6 +123,8 @@ curl http://127.0.0.1:8118/v1/messages \
     "messages": [{"role": "user", "content": "What is 17 * 23? Reply with just the number."}]
   }'
 ```
+
+Both `/v1/chat/completions` (`image_url` content parts) and `/v1/messages` (`image` blocks) support single- and multi-image vision prompts automatically once `mm_sidecar` is installed.
 
 ## Credits & Acknowledgements
 

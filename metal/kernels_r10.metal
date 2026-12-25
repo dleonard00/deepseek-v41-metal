@@ -1797,3 +1797,208 @@ kernel void ds41_qkv_prep_ragged_r10(
         if (lane == 0u) krow[512u + 8u + sg] = uchar(clamp(se + 127, 0, 254));
     }
 }
+
+// ============================================================================
+// 6. Multimodal Vision (VL) Prefill-Only Kernels (ZERO impact on text/decode!)
+//   - ds41_scatter_mm_hc: scatter BF16 vision embeddings into all 4 mHC streams
+//   - ds41_engram_gate_add_vl: skip Engram residual add where image_mask[m] != 0
+//   - ds41_moe_gate_scores_vl: select gate_bias_vl on image tokens (M <= 32)
+//   - ds41_moe_gate_topk_from_raw_vl: select gate_bias_vl on image tokens (M > 8)
+// ============================================================================
+struct ScatterMMHCParams {
+    uint32_t K_mm;
+    uint32_t H;
+    uint32_t M;
+    uint32_t _pad;
+};
+
+// Grid: ((H + 255) / 256, K_mm, 1), TG: (256, 1, 1)
+kernel void ds41_scatter_mm_hc(
+    device const bfloat*  mm_embeds [[buffer(0)]], // [K_mm, H]
+    device const int32_t* mm_pos    [[buffer(1)]], // [K_mm] indices in 0..M-1
+    device bfloat*        h_out     [[buffer(2)]], // [M, 4, H]
+    constant ScatterMMHCParams& p   [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint k = gid.y;
+    if (k >= p.K_mm || d >= p.H) return;
+    int pos = mm_pos[k];
+    if (pos < 0 || uint(pos) >= p.M) return;
+    bfloat v = mm_embeds[(size_t)k * p.H + d];
+    for (uint s = 0u; s < 4u; ++s) {
+        h_out[((size_t)uint(pos) * 4u + s) * p.H + d] = v;
+    }
+}
+
+struct EngramGateVLParams {
+    uint32_t M;
+    uint32_t H;
+    float norm_eps;
+};
+
+// Grid: (M, 4, 1), TG: (256, 1, 1)
+kernel void ds41_engram_gate_add_vl(
+    device bfloat*        h_io       [[buffer(0)]], // [M, 4, H] in/out
+    device const bfloat*  wkv_out    [[buffer(1)]], // [M, 5 * H]
+    device const bfloat*  q_w        [[buffer(2)]], // [4, H]
+    device const bfloat*  k_w        [[buffer(3)]], // [4, H]
+    device const uchar*   image_mask [[buffer(4)]], // [M] 1=image (skip!), 0=text
+    constant EngramGateVLParams& p   [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]])
+{
+    uint m = tgid.x;
+    uint s = tgid.y;
+    if (m >= p.M || s >= 4u) return;
+    if (image_mask[m] != 0u) return; // exact engram_mask = ~image_mask (gate = 0 -> h untouched!)
+
+    device bfloat* hs = h_io + ((size_t)m * 4u + s) * p.H;
+    const device bfloat* ks = wkv_out + (size_t)m * (5u * p.H) + (size_t)s * p.H;
+    const device bfloat* vs = wkv_out + (size_t)m * (5u * p.H) + 4u * p.H;
+    const device bfloat* qw = q_w + (size_t)s * p.H;
+    const device bfloat* kw = k_w + (size_t)s * p.H;
+
+    float sqx = 0.0f, sqk = 0.0f, dotp = 0.0f;
+    for (uint d = sg * 32u + lane; d < p.H; d += 256u) {
+        float x = float(hs[d]);
+        float k = float(ks[d]);
+        float w = float(qw[d]) * float(kw[d]);
+        sqx  += x * x;
+        sqk  += k * k;
+        dotp += x * w * k;
+    }
+    sqx  = simd_sum(sqx);
+    sqk  = simd_sum(sqk);
+    dotp = simd_sum(dotp);
+    threadgroup float rx[8], rk[8], rd[8];
+    if (lane == 0u) { rx[sg] = sqx; rk[sg] = sqk; rd[sg] = dotp; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tx = simd_sum((lane < 8u) ? rx[lane] : 0.0f);
+        float tk = simd_sum((lane < 8u) ? rk[lane] : 0.0f);
+        float td = simd_sum((lane < 8u) ? rd[lane] : 0.0f);
+        if (lane == 0u) {
+            float inv = rsqrt(tx / float(p.H) + p.norm_eps) * rsqrt(tk / float(p.H) + p.norm_eps);
+            float dval = td * inv * rsqrt(float(p.H));
+            float g;
+            if (dval == 0.0f) {
+                g = sigmoid_f32(0.001f);
+            } else {
+                float mag = sqrt(max(fabs(dval), 1e-6f));
+                g = sigmoid_f32((dval < 0.0f) ? -mag : mag);
+            }
+            rx[0] = g;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gate = rx[0];
+    for (uint d = sg * 32u + lane; d < p.H; d += 256u) {
+        hs[d] = bfloat(float(hs[d]) + gate * float(vs[d]));
+    }
+}
+
+struct MoEGateVLParams {
+    uint32_t M;
+    uint32_t H;
+    uint32_t n_experts;
+    uint32_t topk;
+    float route_scale;
+};
+
+// Grid: (n_experts / 8, M, 1), TG: (256, 1, 1)
+kernel void ds41_moe_gate_scores_vl(
+    device const bfloat*  x            [[buffer(0)]],
+    device const bfloat*  gate_w       [[buffer(1)]],
+    device const float*   gate_bias    [[buffer(2)]],
+    device const float*   gate_bias_vl [[buffer(3)]],
+    device const uchar*   image_mask   [[buffer(4)]],
+    device float*         scores_out   [[buffer(5)]],
+    device float*         biased_out   [[buffer(6)]],
+    constant MoEGateVLParams& p        [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]])
+{
+    uint m = tgid.y;
+    uint e = tgid.x * 8u + sg;
+    if (m >= p.M || e >= p.n_experts) return;
+    const device bfloat* xr = x + (size_t)m * p.H;
+    const device bfloat* we = gate_w + (size_t)e * p.H;
+    float dotp = 0.0f;
+    for (uint k = lane * 8u; k < p.H; k += 256u) {
+        const device bfloat4* xp = (const device bfloat4*)(xr + k);
+        const device bfloat4* wp = (const device bfloat4*)(we + k);
+        dotp += dot(float4(xp[0]), float4(wp[0])) + dot(float4(xp[1]), float4(wp[1]));
+    }
+    float raw = simd_sum(dotp);
+    if (lane == 0u) {
+        float sp = (raw > 20.0f) ? raw : metal::precise::log(1.0f + metal::precise::exp(raw));
+        float sc = sqrt(max(sp, 0.0f));
+        float b = (image_mask[m] != 0u) ? gate_bias_vl[e] : gate_bias[e];
+        scores_out[(size_t)m * p.n_experts + e] = sc;
+        biased_out[(size_t)m * p.n_experts + e] = sc + b;
+    }
+}
+
+// Grid: (M, 1, 1), TG: (32, 1, 1)
+kernel void ds41_moe_gate_topk_from_raw_vl(
+    device const float* raw_in       [[buffer(0)]],
+    device const float* gate_bias    [[buffer(1)]],
+    device const float* gate_bias_vl [[buffer(2)]],
+    device const uchar* image_mask   [[buffer(3)]],
+    device int32_t*     topk_ids     [[buffer(4)]],
+    device float*       topk_w       [[buffer(5)]],
+    constant MoEGateVLParams& p      [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint m = tgid;
+    if (m >= p.M) return;
+    const device float* raw = raw_in + (size_t)m * p.n_experts;
+    const device float* bias_ptr = (image_mask[m] != 0u) ? gate_bias_vl : gate_bias;
+
+    float local_s[12];
+    float local_b[12];
+    int   local_e[12];
+    uint n_per = p.n_experts / 32u;
+    for (uint i = 0; i < n_per; ++i) {
+        uint e = lane + i * 32u;
+        float r = raw[e];
+        float sp = (r > 20.0f) ? r : metal::precise::log(1.0f + metal::precise::exp(r));
+        float sc = sqrt(max(sp, 0.0f));
+        local_s[i] = sc;
+        local_b[i] = sc + bias_ptr[e];
+        local_e[i] = int(e);
+    }
+
+    int chosen[8];
+    float cval[8];
+    float wsum = 0.0f;
+    for (uint k = 0; k < p.topk; ++k) {
+        float best_b = -1e30f;
+        float best_s = 0.0f;
+        int   best_e = 0;
+        for (uint i = 0; i < n_per; ++i) {
+            if (local_b[i] > best_b) { best_b = local_b[i]; best_s = local_s[i]; best_e = local_e[i]; }
+        }
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            float ob = simd_shuffle_xor(best_b, off);
+            float os = simd_shuffle_xor(best_s, off);
+            int   oe = simd_shuffle_xor(best_e, off);
+            if (ob > best_b || (ob == best_b && oe < best_e)) { best_b = ob; best_s = os; best_e = oe; }
+        }
+        chosen[k] = best_e;
+        cval[k]   = best_s;
+        wsum     += best_s;
+        for (uint i = 0; i < n_per; ++i) {
+            if (local_e[i] == best_e) local_b[i] = -1e30f;
+        }
+    }
+    if (lane < p.topk) {
+        float inv = p.route_scale / (wsum + 1e-20f);
+        topk_ids[(size_t)m * p.topk + lane] = chosen[lane];
+        topk_w[(size_t)m * p.topk + lane]   = cval[lane] * inv;
+    }
+}

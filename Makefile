@@ -3,7 +3,7 @@ OBJCXX   = xcrun -sdk macosx clang++
 METAL    = xcrun -sdk macosx metal
 METALLIB = xcrun -sdk macosx metallib
 
-CXXFLAGS    = -O3 -std=c++20 -arch arm64 -DACCELERATE_NEW_LAPACK -I native -I src
+CXXFLAGS    = -O3 -std=c++20 -arch arm64 -DACCELERATE_NEW_LAPACK -I native -I src -I include
 OBJCXXFLAGS = -O3 -std=c++20 -fobjc-arc -arch arm64 -I native
 METALFLAGS  = -std=metal4.1 -O3 -I metal
 LDFLAGS     = -lpthread -framework Metal -framework Foundation -framework Accelerate
@@ -13,7 +13,7 @@ all: build/ds41.metallib build/libds41_metal.dylib build/ds41-test build/ds41-pr
 build/regex_bridge.o: native/regex_bridge.mm native/regex_bridge.h | build
 	$(OBJCXX) $(OBJCXXFLAGS) -fPIC -c native/regex_bridge.mm -o $@
 
-build/http_server.o: src/http_server.cpp src/engine.hpp src/weights.hpp src/engram.hpp src/arena.hpp src/safetensors.hpp src/json_mini.hpp src/tokenizer_bpe.hpp native/metal_bridge.h native/regex_bridge.h | build
+build/http_server.o: src/http_server.cpp src/engine.hpp src/weights.hpp src/engram.hpp src/arena.hpp src/safetensors.hpp src/json_mini.hpp src/tokenizer_bpe.hpp native/metal_bridge.h native/regex_bridge.h include/mm_sidecar_client.hpp | build
 	$(CXX) $(CXXFLAGS) -c src/http_server.cpp -o $@
 
 build/ds41-http: build/http_server.o build/metal_bridge.o build/regex_bridge.o

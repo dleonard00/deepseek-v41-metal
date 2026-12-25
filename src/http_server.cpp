@@ -32,6 +32,7 @@
 
 #include "engine.hpp"
 #include "json_mini.hpp"
+#include "mm_sidecar_client.hpp"
 #include "tokenizer_bpe.hpp"
 
 using namespace ds41;
@@ -85,6 +86,12 @@ struct GenRequest {
     bool start_in_thinking = false;
     bool no_dspark = false;
 
+    // Optional multimodal prefill payload (empty for text-only requests!)
+    bool is_multimodal = false;
+    std::vector<int32_t>  mm_positions;
+    std::vector<uint16_t> mm_embeds_bf16;
+    std::vector<uint8_t>  mm_token_types;
+
     // Output queue (lock + cv, zero asyncio overhead!)
     std::mutex q_mtx;
     std::condition_variable q_cv;
@@ -125,6 +132,23 @@ struct GenRequest {
     bool pop_event(TokenEvent& out) {
         std::unique_lock<std::mutex> lk(q_mtx);
         q_cv.wait(lk, [&]() { return !out_q.empty() || cancelled.load() || g_shutdown.load(); });
+        if (out_q.empty()) return false;
+        out = std::move(out_q.front());
+        out_q.pop_front();
+        return true;
+    }
+
+    // Timed pop for SSE keepalives during long 262K prefills
+    bool pop_event_for(TokenEvent& out, int timeout_ms, bool& timed_out) {
+        timed_out = false;
+        std::unique_lock<std::mutex> lk(q_mtx);
+        bool ready = q_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() {
+            return !out_q.empty() || cancelled.load() || g_shutdown.load();
+        });
+        if (!ready) {
+            timed_out = true;
+            return true;
+        }
         if (out_q.empty()) return false;
         out = std::move(out_q.front());
         out_q.pop_front();
@@ -509,6 +533,62 @@ public:
         int cached_len = 0;
         const int n_total = (int)req->prompt_ids.size();
 
+        if (req->is_multimodal) {
+            // Multimodal path: NEVER reuse or save text-only prefix KV (prevents placeholder ID collisions!)
+            eng.reset_slot(slot);
+            slot_tokens[slot].clear();
+            slot_dec_valid_from[slot] = 0;
+            bool use_ced = (n_total >= 384);
+            int ced_tail_ov = SWA_WIN;
+            float inv_t = (req->temperature > 0.0f) ? (1.0f / std::max(req->temperature, 1e-6f)) : 0.0f;
+            if (!eng.prefill_embeds_slot(slot, req->prompt_ids.data(), n_total,
+                                         req->mm_positions, req->mm_embeds_bf16, req->mm_token_types,
+                                         true, nullptr, use_ced, true, ced_tail_ov, &inv_t)) {
+                req->push_event({true, "prefill_embeds_slot failed", 0, 0, 0});
+                req->prev_keep = -1;
+                return;
+            }
+            // Reclaim multimodal host buffers immediately after prefill
+            req->mm_embeds_bf16.clear(); req->mm_embeds_bf16.shrink_to_fit();
+            req->mm_positions.clear();   req->mm_positions.shrink_to_fit();
+            req->mm_token_types.clear(); req->mm_token_types.shrink_to_fit();
+
+            int32_t tok0 = eng.sample_row_exact(0, req->temperature, req->top_p, req->top_k, req->rng_state);
+            int tail_rows = eng.last_prefill_tail_rows;
+            req->gen_ids.push_back(tok0);
+            total_emitted.fetch_add(1, std::memory_order_relaxed);
+            bool is_stop = (tok0 == StreamTextDecoder::EOS_ID);
+            bool is_len  = ((int)req->gen_ids.size() >= req->max_tokens);
+            bool done = is_stop || is_len;
+            req->push_event({false, "", tok0, 0, done ? (is_stop ? 1 : 2) : 0});
+            if (tail_rows > 0) eng.dspark_append_context(slot, tail_rows, 0);
+            if (done) {
+                req->prev_keep = -1;
+                return;
+            }
+            // Prime DSpark with tok0 (1-tok exact AR step — pure text token!)
+            if (!eng.forward_slot(slot, &tok0, 1, true, false, true, false, nullptr,
+                                  false, 0, nullptr, 0, 0, &inv_t)) {
+                req->push_event({true, "prime step failed", 0, 0, 0});
+                req->prev_keep = -1;
+                return;
+            }
+            int32_t tok1 = eng.sample_row_exact(0, req->temperature, req->top_p, req->top_k, req->rng_state);
+            req->gen_ids.push_back(tok1);
+            total_emitted.fetch_add(1, std::memory_order_relaxed);
+            is_stop = (tok1 == StreamTextDecoder::EOS_ID);
+            is_len  = ((int)req->gen_ids.size() >= req->max_tokens);
+            done = is_stop || is_len;
+            req->push_event({false, "", tok1, 0, done ? (is_stop ? 1 : 2) : 0});
+            if (done) {
+                req->prev_keep = -1;
+                return;
+            }
+            req->prev_tap_off = 0;
+            req->prev_keep = 1;
+            return;
+        }
+
         if (live_match > 0) {
             int32_t last3[3] = {
                 live_match >= 3 ? req->prompt_ids[(size_t)(live_match - 3)] : -1,
@@ -862,6 +942,10 @@ public:
                     std::vector<std::shared_ptr<GenRequest>> short_reqs, other_reqs;
                     int short_sum = 0;
                     for (auto& r : admit_q) {
+                        if (r->is_multimodal) {
+                            other_reqs.push_back(std::move(r));
+                            continue;
+                        }
                         bool enc_only = false;
                         auto [pidx, cl] = find_best_prefix(r->prompt_ids, enc_only);
                         int rem = (int)r->prompt_ids.size() - ((!enc_only && pidx >= 0) ? cl : 0);
@@ -877,7 +961,7 @@ public:
                         std::vector<int> slots_b;
                         slots_b.reserve(short_reqs.size());
                         for (size_t i = 0; i < short_reqs.size(); ++i) {
-                            int need = (int)short_reqs[i]->prompt_ids.size() + short_reqs[i]->max_tokens + 64;
+                            int need = std::min(MAX_SEQ, (int)short_reqs[i]->prompt_ids.size() + short_reqs[i]->max_tokens + 64);
                             int s = pop_eligible_slot(free_slots, need, (int)short_reqs[i]->prompt_ids.size());
                             if (s < 0) break;
                             slots_b.push_back(s);
@@ -900,13 +984,21 @@ public:
                         other_reqs.insert(other_reqs.begin(), std::move(short_reqs[0]));
                     }
                     for (auto& r : other_reqs) {
-                        int need = (int)r->prompt_ids.size() + r->max_tokens + 64;
-                        int exact_fi = find_exact_repeat_slot(r->prompt_ids, need, free_slots);
+                        int need = std::min(MAX_SEQ, (int)r->prompt_ids.size() + r->max_tokens + 64);
+                        int exact_fi = r->is_multimodal ? -1 : find_exact_repeat_slot(r->prompt_ids, need, free_slots);
                         int slot = -1;
                         if (exact_fi >= 0) {
                             slot = free_slots[(size_t)exact_fi];
                             free_slots.erase(free_slots.begin() + exact_fi);
                             prefill_exact_repeat_hit(r, slot);
+                        } else if (r->is_multimodal) {
+                            slot = pop_eligible_slot(free_slots, need, (int)r->prompt_ids.size());
+                            if (slot < 0) {
+                                std::lock_guard<std::mutex> lk(pend_mtx);
+                                pending.push_front(std::move(r));
+                                continue;
+                            }
+                            prefill_req(r, slot, 0, false);
                         } else {
                             int live_fi = -1, live_m = 0;
                             bool live_enc = false;
@@ -959,7 +1051,7 @@ public:
                     float inv_t = (req->temperature > 0.0f) ? (1.0f / std::max(req->temperature, 1e-6f)) : 0.0f;
                     eng.forward_slot(req->slot, &last_tok, 1, true, false, false, false, nullptr,
                                      false, 0, nullptr, 0, 0, &inv_t);
-                    slot_tokens[req->slot].push_back(last_tok);
+                    if (!req->is_multimodal) slot_tokens[req->slot].push_back(last_tok);
                     int32_t nxt = eng.sample_row_exact(0, req->temperature, req->top_p, req->top_k, req->rng_state);
                     req->gen_ids.push_back(nxt);
                     total_emitted.fetch_add(1, std::memory_order_relaxed);
@@ -1076,7 +1168,9 @@ public:
                     }
                     if (keep < R) eng.rollback_slot(req->slot, keep);
                 }
-                for (int i = 0; i < keep; ++i) slot_tokens[req->slot].push_back(prop[i]);
+                if (!req->is_multimodal) {
+                    for (int i = 0; i < keep; ++i) slot_tokens[req->slot].push_back(prop[i]);
+                }
                 req->prev_tap_off = 0;
                 req->prev_keep = keep;
 
@@ -1320,7 +1414,9 @@ public:
                         update_cal(*r, confs_flat + idx * 8, acc_flags_all[idx], std::min(keep, R - 1));
                         if (keep < R) eng.rollback_slot(r->slot, keep);
                     }
-                    for (int i = 0; i < keep; ++i) slot_tokens[r->slot].push_back(prop[i]);
+                    if (!r->is_multimodal) {
+                        for (int i = 0; i < keep; ++i) slot_tokens[r->slot].push_back(prop[i]);
+                    }
                     r->prev_tap_off = off;
                     r->prev_keep = keep;
 
@@ -1424,8 +1520,9 @@ static bool read_http_request(int fd, std::string& method, std::string& path, st
     }
 
     body = raw.substr(hdr_end + 4);
+    static constexpr size_t MAX_HTTP_BODY_BYTES = 256ull * 1024ull * 1024ull; // 256 MiB for multi-image base64 + 262K prompts!
     if (!chunked) {
-        if (content_len > 32ull * 1024ull * 1024ull) return false;
+        if (content_len > MAX_HTTP_BODY_BYTES) return false;
         body.reserve(content_len);
         while (body.size() < content_len) {
             ssize_t n = ::recv(fd, buf, std::min(sizeof(buf), content_len - body.size()), 0);
@@ -1446,6 +1543,7 @@ static bool read_http_request(int fd, std::string& method, std::string& path, st
             size_t csz = std::strtoull(acc.substr(pos, cr - pos).c_str(), nullptr, 16);
             pos = cr + 2;
             if (csz == 0) break;
+            if (body.size() + csz > MAX_HTTP_BODY_BYTES) return false;
             while (acc.size() < pos + csz + 2) {
                 ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
                 if (n <= 0) return false;
@@ -1475,16 +1573,29 @@ struct TokGuard {
         if (!already_acquired) s->inflight_tok.fetch_add(1, std::memory_order_relaxed);
     }
     void disarm() { active = false; }
-    ~TokGuard() {
+    void release_now() {
         if (active) {
+            active = false;
             if (s->inflight_tok.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 s->pend_cv.notify_one();
             }
         }
     }
+    ~TokGuard() {
+        release_now();
+    }
 };
 
-static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
+static void send_json_error(int fd, int status, const char* status_text, const std::string& msg) {
+    JsonVal err = JsonVal::make_object();
+    err.set("message", JsonVal::make_str(msg));
+    err.set("type", JsonVal::make_str(status == 400 ? "invalid_request_error" : "server_error"));
+    JsonVal root = JsonVal::make_object();
+    root.set("error", std::move(err));
+    send_json_resp(fd, status, status_text, root.dump());
+}
+
+static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched, mm_sidecar::Client& mm_client) {
     TokGuard tg(&sched, true); // Move 37 R10: Atomic accept()->TokGuard handoff!
     int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -1505,6 +1616,9 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
         j.set("model", JsonVal::make_str(sched.model_id));
         j.set("ready_s", JsonVal::make_double(std::round(sched.ready_s * 100.0) / 100.0));
         j.set("server", JsonVal::make_str("ds41-http-native-cpp"));
+        j.set("max_ctx", JsonVal::make_int(MAX_SEQ));
+        j.set("vision", JsonVal::make_bool(true));
+        j.set("mm_sidecar_running", JsonVal::make_bool(mm_client.is_running()));
         JsonVal ss = JsonVal::make_object();
         ss.set("cycles", JsonVal::make_int((int64_t)cyc));
         ss.set("proposed", JsonVal::make_int((int64_t)prop));
@@ -1525,6 +1639,12 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
         m.set("object", JsonVal::make_str("model"));
         m.set("created", JsonVal::make_int((int64_t)::time(nullptr)));
         m.set("owned_by", JsonVal::make_str("deepseek-v41-metal"));
+        m.set("context_length", JsonVal::make_int(MAX_SEQ));
+        m.set("max_model_len", JsonVal::make_int(MAX_SEQ));
+        JsonVal mods = JsonVal::make_array();
+        mods.push(JsonVal::make_str("text"));
+        mods.push(JsonVal::make_str("image"));
+        m.set("modalities", std::move(mods));
         JsonVal arr = JsonVal::make_array();
         arr.push(std::move(m));
         JsonVal root = JsonVal::make_object();
@@ -1792,51 +1912,103 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
             }
         };
 
-        JsonVal jbody;
-        if (!JsonParser::parse(body, jbody)) {
-            send_json_resp(fd, 400, "Bad Request", "{\"error\":\"invalid json\"}");
-            ::close(fd);
-            return;
-        }
-        const JsonVal* msgs = jbody.get("messages");
-        if (!msgs || !msgs->is_array() || msgs->a.empty()) {
-            send_json_resp(fd, 400, "Bad Request", "{\"error\":\"messages is required\"}");
-            ::close(fd);
-            return;
-        }
-
-        bool start_in_thinking = false;
-        std::string rendered = ByteLevelBPE::render_chat_template(*msgs, jbody, true, start_in_thinking);
-        std::vector<int32_t> prompt_ids = tok.encode(rendered);
-
         auto req = std::make_shared<GenRequest>();
         req->req_id = make_id("chatcmpl-");
-        req->prompt_ids = std::move(prompt_ids);
-        if (const JsonVal* v = jbody.get("max_completion_tokens"); v && v->is_number()) req->max_tokens = (int)v->as_int();
-        else if (const JsonVal* v2 = jbody.get("max_tokens"); v2 && v2->is_number()) req->max_tokens = (int)v2->as_int();
-        else req->max_tokens = 1024;
-        if (const JsonVal* v = jbody.get("temperature"); v && v->is_number()) req->temperature = (float)v->as_double();
-        if (const JsonVal* v = jbody.get("top_p"); v && v->is_number()) req->top_p = (float)v->as_double();
-        if (const JsonVal* v = jbody.get("top_k"); v && v->is_number()) req->top_k = (int)v->as_int();
-        if (const JsonVal* v = jbody.get("stop")) {
-            if (v->is_str()) req->stop_strings.push_back(v->s);
-            else if (v->is_array()) for (const auto& s : v->a) if (s.is_str()) req->stop_strings.push_back(s.s);
-        }
-        req->start_in_thinking = start_in_thinking;
-        if (const JsonVal* v = jbody.get("no_dspark"); v && v->is_bool()) req->no_dspark = v->b;
-        req->init_rng_and_cal();
-
-        bool stream = jbody.get("stream") ? jbody.get("stream")->as_bool(false) : false;
+        bool start_in_thinking = false;
+        bool stream = false;
         bool include_usage = true;
-        if (const JsonVal* so = jbody.get("stream_options"); so && so->is_object()) {
-            if (const JsonVal* iu = so->get("include_usage"); iu && iu->is_bool()) include_usage = iu->b;
+        bool release_tok_on_submit = true;
+
+        if (mm_sidecar::has_multimodal_content(body)) {
+            // Release burst coalescing token BEFORE blocking on sidecar vision encoding!
+            tg.release_now();
+            release_tok_on_submit = false;
+            mm_sidecar::MMResult mm = mm_client.encode_raw_request(body, "/v1/chat/completions");
+            if (!mm.ok) {
+                send_json_error(fd, 400, "Bad Request", mm.error.empty() ? "multimodal encode failed" : mm.error);
+                ::close(fd);
+                return;
+            }
+            if (mm.num_mm_tokens > 0 && mm.hidden_size != (uint32_t)H_DIM) {
+                send_json_error(fd, 500, "Internal Server Error",
+                                "mm-sidecar hidden_size mismatch: got " + std::to_string(mm.hidden_size));
+                ::close(fd);
+                return;
+            }
+            req->prompt_ids     = std::move(mm.input_ids);
+            req->is_multimodal  = (mm.num_mm_tokens > 0);
+            req->mm_positions   = std::move(mm.mm_positions);
+            req->mm_embeds_bf16 = std::move(mm.mm_embeds_bf16);
+            req->mm_token_types = std::move(mm.mm_token_types);
+            req->max_tokens     = mm.parsed.max_tokens;
+            req->temperature    = mm.parsed.temperature;
+            req->top_p          = mm.parsed.top_p;
+            req->top_k          = mm.parsed.top_k;
+            req->stop_strings   = std::move(mm.parsed.stop_strings);
+            start_in_thinking   = mm.parsed.in_thinking;
+            stream              = mm.parsed.stream;
+            if (body.find("\"include_usage\":false") != std::string::npos ||
+                body.find("\"include_usage\": false") != std::string::npos) {
+                include_usage = false;
+            }
+            if (body.find("\"no_dspark\":true") != std::string::npos ||
+                body.find("\"no_dspark\": true") != std::string::npos) {
+                req->no_dspark = true;
+            }
+        } else {
+            JsonVal jbody;
+            if (!JsonParser::parse(body, jbody)) {
+                send_json_resp(fd, 400, "Bad Request", "{\"error\":\"invalid json\"}");
+                ::close(fd);
+                return;
+            }
+            const JsonVal* msgs = jbody.get("messages");
+            if (!msgs || !msgs->is_array() || msgs->a.empty()) {
+                send_json_resp(fd, 400, "Bad Request", "{\"error\":\"messages is required\"}");
+                ::close(fd);
+                return;
+            }
+
+            std::string rendered = ByteLevelBPE::render_chat_template(*msgs, jbody, true, start_in_thinking);
+            req->prompt_ids = tok.encode(rendered);
+            if (const JsonVal* v = jbody.get("max_completion_tokens"); v && v->is_number()) req->max_tokens = (int)v->as_int();
+            else if (const JsonVal* v2 = jbody.get("max_tokens"); v2 && v2->is_number()) req->max_tokens = (int)v2->as_int();
+            else req->max_tokens = 1024;
+            if (const JsonVal* v = jbody.get("temperature"); v && v->is_number()) req->temperature = (float)v->as_double();
+            if (const JsonVal* v = jbody.get("top_p"); v && v->is_number()) req->top_p = (float)v->as_double();
+            if (const JsonVal* v = jbody.get("top_k"); v && v->is_number()) req->top_k = (int)v->as_int();
+            if (const JsonVal* v = jbody.get("stop")) {
+                if (v->is_str()) req->stop_strings.push_back(v->s);
+                else if (v->is_array()) for (const auto& s : v->a) if (s.is_str()) req->stop_strings.push_back(s.s);
+            }
+            if (const JsonVal* v = jbody.get("no_dspark"); v && v->is_bool()) req->no_dspark = v->b;
+            stream = jbody.get("stream") ? jbody.get("stream")->as_bool(false) : false;
+            if (const JsonVal* so = jbody.get("stream_options"); so && so->is_object()) {
+                if (const JsonVal* iu = so->get("include_usage"); iu && iu->is_bool()) include_usage = iu->b;
+            }
         }
+
+        if (req->prompt_ids.empty()) {
+            send_json_error(fd, 400, "Bad Request", "prompt is empty");
+            ::close(fd);
+            return;
+        }
+        if (req->prompt_ids.size() >= (size_t)MAX_SEQ) {
+            send_json_error(fd, 400, "Bad Request",
+                            "prompt_tokens (" + std::to_string(req->prompt_ids.size()) +
+                            ") exceeds max_context_length (" + std::to_string(MAX_SEQ) + ")");
+            ::close(fd);
+            return;
+        }
+        req->max_tokens = std::max(1, std::min(req->max_tokens, MAX_SEQ - (int)req->prompt_ids.size()));
+        req->start_in_thinking = start_in_thinking;
+        req->init_rng_and_cal();
 
         const int prompt_tokens = (int)req->prompt_ids.size();
         const int64_t created = (int64_t)::time(nullptr);
         const std::string req_id = req->req_id;
-        tg.disarm();
-        sched.submit(req, true);
+        if (release_tok_on_submit) tg.disarm();
+        sched.submit(req, release_tok_on_submit);
 
         StreamTextDecoder dec;
         dec.in_thinking = start_in_thinking;
@@ -2008,7 +2180,16 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
             return send_all(fd, frame.data(), frame.size());
         };
         TokenEvent ev;
-        while (req->pop_event(ev)) {
+        bool timed_out = false;
+        while (req->pop_event_for(ev, 10000, timed_out)) {
+            if (timed_out) {
+                static const char ka[] = ": keepalive\n\n";
+                if (!send_all(fd, ka, sizeof(ka) - 1)) {
+                    req->cancelled.store(true);
+                    break;
+                }
+                continue;
+            }
             if (ev.is_error) {
                 frame = "data: {\"error\":{\"message\":\"" + ev.error_msg + "\"}}\n\n";
                 send_all(fd, frame.data(), frame.size());
@@ -2116,11 +2297,20 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
             prompt_ids.insert(prompt_ids.begin(), 0); // BOS <｜begin▁of▁sentence｜>
         }
 
+        if (prompt_ids.size() >= (size_t)MAX_SEQ) {
+            send_json_error(fd, 400, "Bad Request",
+                            "prompt_tokens (" + std::to_string(prompt_ids.size()) +
+                            ") exceeds max_context_length (" + std::to_string(MAX_SEQ) + ")");
+            ::close(fd);
+            return;
+        }
+
         auto req = std::make_shared<GenRequest>();
         req->req_id = make_id("cmpl-");
         req->prompt_ids = std::move(prompt_ids);
         if (const JsonVal* v = jbody.get("max_tokens"); v && v->is_number()) req->max_tokens = (int)v->as_int();
         else req->max_tokens = 256;
+        req->max_tokens = std::max(1, std::min(req->max_tokens, MAX_SEQ - (int)req->prompt_ids.size()));
         if (const JsonVal* v = jbody.get("temperature"); v && v->is_number()) req->temperature = (float)v->as_double();
         if (const JsonVal* v = jbody.get("top_p"); v && v->is_number()) req->top_p = (float)v->as_double();
         if (const JsonVal* v = jbody.get("top_k"); v && v->is_number()) req->top_k = (int)v->as_int();
@@ -2218,7 +2408,16 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
             if (!send_all(fd, frame.data(), frame.size())) { req->cancelled.store(true); ::close(fd); return; }
         }
         TokenEvent ev;
-        while (req->pop_event(ev)) {
+        bool timed_out = false;
+        while (req->pop_event_for(ev, 10000, timed_out)) {
+            if (timed_out) {
+                static const char ka[] = ": keepalive\n\n";
+                if (!send_all(fd, ka, sizeof(ka) - 1)) {
+                    req->cancelled.store(true);
+                    break;
+                }
+                continue;
+            }
             if (ev.is_error) {
                 frame = "data: {\"error\":{\"message\":\"" + ev.error_msg + "\"}}\n\n";
                 send_all(fd, frame.data(), frame.size());
@@ -2279,66 +2478,114 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
     }
 
     if (method == "POST" && path == "/v1/messages") {
-        JsonVal jbody;
-        if (!JsonParser::parse(body, jbody)) {
-            send_json_resp(fd, 400, "Bad Request", "{\"error\":\"invalid json\"}");
+        auto req = std::make_shared<GenRequest>();
+        req->req_id = make_id("msg_");
+        bool start_in_thinking = false;
+        bool stream = false;
+        bool release_tok_on_submit = true;
+
+        if (mm_sidecar::has_multimodal_content(body)) {
+            tg.release_now();
+            release_tok_on_submit = false;
+            mm_sidecar::MMResult mm = mm_client.encode_raw_request(body, "/v1/messages");
+            if (!mm.ok) {
+                send_json_error(fd, 400, "Bad Request", mm.error.empty() ? "multimodal encode failed" : mm.error);
+                ::close(fd);
+                return;
+            }
+            if (mm.num_mm_tokens > 0 && mm.hidden_size != (uint32_t)H_DIM) {
+                send_json_error(fd, 500, "Internal Server Error",
+                                "mm-sidecar hidden_size mismatch: got " + std::to_string(mm.hidden_size));
+                ::close(fd);
+                return;
+            }
+            req->prompt_ids     = std::move(mm.input_ids);
+            req->is_multimodal  = (mm.num_mm_tokens > 0);
+            req->mm_positions   = std::move(mm.mm_positions);
+            req->mm_embeds_bf16 = std::move(mm.mm_embeds_bf16);
+            req->mm_token_types = std::move(mm.mm_token_types);
+            req->max_tokens     = mm.parsed.max_tokens;
+            req->temperature    = mm.parsed.temperature;
+            req->top_p          = mm.parsed.top_p;
+            req->top_k          = mm.parsed.top_k;
+            req->stop_strings   = std::move(mm.parsed.stop_strings);
+            start_in_thinking   = mm.parsed.in_thinking;
+            stream              = mm.parsed.stream;
+            if (body.find("\"no_dspark\":true") != std::string::npos ||
+                body.find("\"no_dspark\": true") != std::string::npos) {
+                req->no_dspark = true;
+            }
+        } else {
+            JsonVal jbody;
+            if (!JsonParser::parse(body, jbody)) {
+                send_json_resp(fd, 400, "Bad Request", "{\"error\":\"invalid json\"}");
+                ::close(fd);
+                return;
+            }
+            JsonVal norm_msgs = JsonVal::make_array();
+            if (const JsonVal* sp = jbody.get("system")) {
+                std::string stxt;
+                if (sp->is_str()) stxt = sp->s;
+                else if (sp->is_array()) {
+                    for (const auto& b : sp->a) {
+                        if (b.is_object() && b.get("text")) {
+                            if (!stxt.empty()) stxt.push_back('\n');
+                            stxt += b.get("text")->as_str();
+                        }
+                    }
+                }
+                if (!stxt.empty()) {
+                    JsonVal sm = JsonVal::make_object();
+                    sm.set("role", JsonVal::make_str("system"));
+                    sm.set("content", JsonVal::make_str(stxt));
+                    norm_msgs.push(std::move(sm));
+                }
+            }
+            if (const JsonVal* rm = jbody.get("messages"); rm && rm->is_array()) {
+                for (const auto& m : rm->a) {
+                    if (!m.is_object()) continue;
+                    JsonVal nm = JsonVal::make_object();
+                    nm.set("role", JsonVal::make_str(m.get("role") ? m.get("role")->as_str() : "user"));
+                    nm.set("content", JsonVal::make_str(ByteLevelBPE::extract_text_content(m.get("content"))));
+                    norm_msgs.push(std::move(nm));
+                }
+            }
+
+            // Anthropic default: thinking OFF unless explicitly requested!
+            std::string rendered = ByteLevelBPE::render_chat_template(norm_msgs, jbody, false, start_in_thinking);
+            req->prompt_ids = tok.encode(rendered);
+            if (const JsonVal* v = jbody.get("max_tokens"); v && v->is_number()) req->max_tokens = (int)v->as_int();
+            else req->max_tokens = 1024;
+            if (const JsonVal* v = jbody.get("temperature"); v && v->is_number()) req->temperature = (float)v->as_double();
+            if (const JsonVal* v = jbody.get("top_p"); v && v->is_number()) req->top_p = (float)v->as_double();
+            if (const JsonVal* v = jbody.get("top_k"); v && v->is_number()) req->top_k = (int)v->as_int();
+            if (const JsonVal* v = jbody.get("stop_sequences"); v && v->is_array()) {
+                for (const auto& s : v->a) if (s.is_str()) req->stop_strings.push_back(s.s);
+            }
+            if (const JsonVal* v = jbody.get("no_dspark"); v && v->is_bool()) req->no_dspark = v->b;
+            stream = jbody.get("stream") ? jbody.get("stream")->as_bool(false) : false;
+        }
+
+        if (req->prompt_ids.empty()) {
+            send_json_error(fd, 400, "Bad Request", "prompt is empty");
             ::close(fd);
             return;
         }
-        JsonVal norm_msgs = JsonVal::make_array();
-        if (const JsonVal* sp = jbody.get("system")) {
-            std::string stxt;
-            if (sp->is_str()) stxt = sp->s;
-            else if (sp->is_array()) {
-                for (const auto& b : sp->a) {
-                    if (b.is_object() && b.get("text")) {
-                        if (!stxt.empty()) stxt.push_back('\n');
-                        stxt += b.get("text")->as_str();
-                    }
-                }
-            }
-            if (!stxt.empty()) {
-                JsonVal sm = JsonVal::make_object();
-                sm.set("role", JsonVal::make_str("system"));
-                sm.set("content", JsonVal::make_str(stxt));
-                norm_msgs.push(std::move(sm));
-            }
+        if (req->prompt_ids.size() >= (size_t)MAX_SEQ) {
+            send_json_error(fd, 400, "Bad Request",
+                            "prompt_tokens (" + std::to_string(req->prompt_ids.size()) +
+                            ") exceeds max_context_length (" + std::to_string(MAX_SEQ) + ")");
+            ::close(fd);
+            return;
         }
-        if (const JsonVal* rm = jbody.get("messages"); rm && rm->is_array()) {
-            for (const auto& m : rm->a) {
-                if (!m.is_object()) continue;
-                JsonVal nm = JsonVal::make_object();
-                nm.set("role", JsonVal::make_str(m.get("role") ? m.get("role")->as_str() : "user"));
-                nm.set("content", JsonVal::make_str(ByteLevelBPE::extract_text_content(m.get("content"))));
-                norm_msgs.push(std::move(nm));
-            }
-        }
-
-        // Anthropic default: thinking OFF unless explicitly requested!
-        bool start_in_thinking = false;
-        std::string rendered = ByteLevelBPE::render_chat_template(norm_msgs, jbody, false, start_in_thinking);
-        std::vector<int32_t> prompt_ids = tok.encode(rendered);
-
-        auto req = std::make_shared<GenRequest>();
-        req->req_id = make_id("msg_");
-        req->prompt_ids = std::move(prompt_ids);
-        if (const JsonVal* v = jbody.get("max_tokens"); v && v->is_number()) req->max_tokens = (int)v->as_int();
-        else req->max_tokens = 1024;
-        if (const JsonVal* v = jbody.get("temperature"); v && v->is_number()) req->temperature = (float)v->as_double();
-        if (const JsonVal* v = jbody.get("top_p"); v && v->is_number()) req->top_p = (float)v->as_double();
-        if (const JsonVal* v = jbody.get("top_k"); v && v->is_number()) req->top_k = (int)v->as_int();
-        if (const JsonVal* v = jbody.get("stop_sequences"); v && v->is_array()) {
-            for (const auto& s : v->a) if (s.is_str()) req->stop_strings.push_back(s.s);
-        }
+        req->max_tokens = std::max(1, std::min(req->max_tokens, MAX_SEQ - (int)req->prompt_ids.size()));
         req->start_in_thinking = start_in_thinking;
-        if (const JsonVal* v = jbody.get("no_dspark"); v && v->is_bool()) req->no_dspark = v->b;
         req->init_rng_and_cal();
 
-        bool stream = jbody.get("stream") ? jbody.get("stream")->as_bool(false) : false;
         const int prompt_tokens = (int)req->prompt_ids.size();
         const std::string msg_id = req->req_id;
-        tg.disarm();
-        sched.submit(req, true);
+        if (release_tok_on_submit) tg.disarm();
+        sched.submit(req, release_tok_on_submit);
 
         StreamTextDecoder dec;
         dec.in_thinking = start_in_thinking;
@@ -2416,7 +2663,16 @@ static void handle_client(int fd, ByteLevelBPE& tok, NativeScheduler& sched) {
         int cur_type = 0; // 0=none, 1=thinking, 2=text
         std::string dt, dc, acc_text;
         TokenEvent ev;
-        while (req->pop_event(ev)) {
+        bool timed_out = false;
+        while (req->pop_event_for(ev, 10000, timed_out)) {
+            if (timed_out) {
+                static const char ka[] = ": keepalive\n\n";
+                if (!send_all(fd, ka, sizeof(ka) - 1)) {
+                    req->cancelled.store(true);
+                    break;
+                }
+                continue;
+            }
             if (ev.is_error) {
                 frame = "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"" + ev.error_msg + "\"}}\n\n";
                 send_all(fd, frame.data(), frame.size());
@@ -2762,6 +3018,12 @@ int main(int argc, char** argv) {
     double ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     NativeScheduler sched(eng, model_id, ready_s);
 
+    // Lazy multimodal encoder sidecar (ZERO spawn/RAM overhead for text-only requests!)
+    mm_sidecar::Config mm_cfg;
+    mm_cfg.model_dir = model_dir;
+    mm_cfg.family = "deepseek_v41";
+    mm_sidecar::Client mm_client(mm_cfg);
+
     g_listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (g_listen_fd < 0) { perror("socket"); return 1; }
     int one = 1;
@@ -2775,8 +3037,8 @@ int main(int argc, char** argv) {
     if (::bind(g_listen_fd, (sockaddr*)&addr, sizeof(addr)) != 0) { perror("bind"); return 1; }
     if (::listen(g_listen_fd, 256) != 0) { perror("listen"); return 1; }
 
-    printf("[ds41-http] DeepSeek-V4.1-Flash-1214 Native C++ HTTP/SSE Server READY in %.2fs on http://%s:%d (model_id=%s)\n",
-           ready_s, host.c_str(), port, model_id.c_str());
+    printf("[ds41-http] DeepSeek-V4.1-Flash-1214 Native C++ HTTP/SSE Server READY in %.2fs on http://%s:%d (model_id=%s, max_ctx=%d, vision=lazy)\n",
+           ready_s, host.c_str(), port, model_id.c_str(), MAX_SEQ);
     fflush(stdout);
 
     while (!g_shutdown.load()) {
@@ -2789,11 +3051,12 @@ int main(int argc, char** argv) {
         }
         // Move 37 R10: Increment inflight_tok BEFORE spawning thread so c8..c64 bursts coalesce 100% into 1 wave!
         sched.inflight_tok.fetch_add(1, std::memory_order_acq_rel);
-        std::thread([cfd, &tok, &sched]() {
-            handle_client(cfd, tok, sched);
+        std::thread([cfd, &tok, &sched, &mm_client]() {
+            handle_client(cfd, tok, sched, mm_client);
         }).detach();
     }
 
+    mm_client.stop();
     sched.shutdown();
     return 0;
 }

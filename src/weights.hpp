@@ -116,6 +116,8 @@ struct BlockWeights {
     // MoE FFN
     ergo::Slice gate_w;                                  // BF16 [E, 5120]
     ergo::Slice gate_bias;                               // F32 [E]
+    ergo::Slice gate_bias_vl;                            // F32 [E] (vision token MoE bias!)
+    bool has_gate_bias_vl = false;
     MxProj shared_w1, shared_w2, shared_w3;              // MXFP8 [2304,5120], [5120,2304], [2304,5120]
     MxProj experts_w1, experts_w2, experts_w3;           // MXFP4 [E,2304,5120], [E,5120,2304], [E,2304,5120]
 };
@@ -347,6 +349,10 @@ struct ModelWeights {
 
             if (!req(pfx + ".ffn.gate.weight", b.gate_w)) return false;
             if (!req(pfx + ".ffn.gate.bias",   b.gate_bias)) return false;
+            if (idx.tensors.find(pfx + ".ffn.gate.bias_vl") != idx.tensors.end()) {
+                if (!req(pfx + ".ffn.gate.bias_vl", b.gate_bias_vl)) return false;
+                b.has_gate_bias_vl = true;
+            }
             if (!req_mx(pfx + ".ffn.shared_experts.w1", b.shared_w1)) return false;
             if (!req_mx(pfx + ".ffn.shared_experts.w2", b.shared_w2)) return false;
             if (!req_mx(pfx + ".ffn.shared_experts.w3", b.shared_w3)) return false;
