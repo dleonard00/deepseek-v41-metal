@@ -129,19 +129,25 @@ cmd_start() {
             >"$LOGFILE" 2>&1 &
     fi
     echo $! >"$PIDFILE"
-    for _ in $(seq 1 180); do
-        if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+    for _ in $(seq 1 300); do
+        if curl -sf --max-time 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
             echo "deepseek-v41-metal ready on http://127.0.0.1:$PORT (pid $(cat "$PIDFILE"))"
             return 0
         fi
         if ! kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
             echo "deepseek-v41-metal exited during startup! Log tail:" >&2
             tail -n 40 "$LOGFILE" >&2
+            rm -f "$PIDFILE"
             return 1
         fi
         sleep 0.5
     done
     echo "Timed out waiting for deepseek-v41-metal on port $PORT" >&2
+    if [[ -s "$LOGFILE" ]]; then
+        echo "Log tail ($LOGFILE):" >&2
+        tail -n 40 "$LOGFILE" >&2
+    fi
+    cmd_stop >/dev/null 2>&1 || true
     return 1
 }
 
